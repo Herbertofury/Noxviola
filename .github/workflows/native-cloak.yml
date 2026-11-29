@@ -1,0 +1,77 @@
+name: Native Rust browser contracts
+
+on:
+  push:
+    paths: ['native/cloak/**', 'native/core/**', 'native/hermes/apps/hermes-desktop/**', '.github/workflows/native-cloak.yml']
+  pull_request:
+    paths: ['native/cloak/**', 'native/core/**', 'native/hermes/apps/hermes-desktop/**', '.github/workflows/native-cloak.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-cloak-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  contracts:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      CARGO_INCREMENTAL: '0'
+    defaults:
+      run:
+        working-directory: native/cloak
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+      - run: cargo fmt --all -- --check
+      - run: cargo test --locked --all-targets
+      - name: Verify the native profile dependency path
+        run: cargo test --locked --no-default-features --lib --test profile_contract --test native_profile_contract --test native_session_contract
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo build --locked --release
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: noxviola-cloak-${{ runner.os }}-${{ runner.arch }}
+          path: |
+            native/cloak/target/release/noxviola-cloak
+            native/cloak/target/release/noxviola-cloak.exe
+            native/cloak/README.md
+            native/cloak/PARITY.md
+            native/cloak/VALIDATION.md
+            native/cloak/parity.json
+            native/cloak/THIRD_PARTY_NOTICES.md
+          if-no-files-found: error
+          retention-days: 7
+
+  browser-runtime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CARGO_INCREMENTAL: '0'
+    defaults:
+      run:
+        working-directory: native/cloak
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: 1.100.1
+      - name: Select isolated browser qualification executable
+        shell: bash
+        run: |
+          browser_path="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || true)"
+          test -n "$browser_path"
+          "$browser_path" --version
+          echo "NOXVIOLA_TEST_BROWSER=$browser_path" >> "$GITHUB_ENV"
+      - name: Execute real browser workflow contracts
+        run: cargo test --locked --tests -- --ignored --nocapture --test-threads=1

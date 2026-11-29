@@ -13,7 +13,7 @@ glow.workspace = true
 hermes-ui = { path = "../../crates/hermes-ui" }
 log.workspace = true
 noxviola-core = { path = "../../../core" }
-fs2 = "0.4"
+noxviola-cloak = { path = "../../../cloak", default-features = false }
 servo.workspace = true
 slint.workspace = true
 surfman.workspace = true

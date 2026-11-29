@@ -2,6 +2,18 @@
 
 Updated 2026-11-07 UTC. This is the maintained Noxviola continuation index. Project-local plans remain authoritative for implementation detail. The earlier checklist and verified checkpoints are preserved below; an old checkpoint does not close a whole project.
 
+
+## Native AI orchestration command center · 2026-11-25
+
+- [ ] Deliver Noxviola's native multi-chat AI command center and Project Constellation parity, with real user-selected Extra High/Pro and other provider modes, parallel independent or cooperating jobs, dependency orchestration, live dashboard, project knowledge/output vault, recovery, permissions, native local tooling and zero-loss performance. Include provider/account/model/effort launch recipes, one-or-many agent dispatch and a persistent opt-in Approval Autopilot for preauthorized routine GitHub, Drive, cloud-use and other supported prompts across foreground/background chats, with prompt-clearance and continuation proof, attention fallback, scoped policies and native multi-job acceptance. The [living master directive and AI-M1–AI-M6 milestones](https://github.com/Herbertofury/Noxviola/blob/browser/enderloom-baseline-20261115/docs/browser/MASTER-GOAL.md#8a-flagship-feature-native-ai-orchestration-command-center) are authoritative; continue the existing PR #5 implementation without duplicating the backlog or merging held PRs. All milestones remain open; this is a planning checkpoint, not implemented functionality.
+
+## Shared browser core: actual next implementation · 2026-11-28
+
+- [ ] Start from Enderloom’s working browser, preserve original runtime and compare Rust components before promotion. Add the new-tab container picker: named color/icon, create, assign, rename, manage, and reset. No account state moves between containers.
+- [ ] In one real Noxviola window, split two same-site tabs from different profiles; resize, swap, open correctly scoped popups, restart, and verify account separation again. Test the same browser contract in Athena’s Project Constellation-derived workspace with two user-authorized ChatGPT containers and a Claude container. No new remote-control scope or automatic account switching.
+- [ ] Ship separate Chrome, Firefox, Edge and Opera GX presentation packs and a tested host/extension compatibility matrix. Map the actual tab, sidebar, account, permission and media behaviors. Do not call a theme complete compatibility.
+- [ ] For creator/media and mod sites, reuse Athena’s M1 provider fixtures and Modding-Knowledge’s public record format. Start with the same Modrinth, CurseForge, GitHub Releases and Nexus adapter proof as Enderloom and ModHunter instead of cloning scraping or download logic. Record candidate source, actual host, scope and blockers in [Athena’s shared browser and adapter rollout](https://github.com/Herbertofury/Athena/pull/535).
+
 ## New character/catalog requests · 2026-11-15
 
 - [ ] Reconcile and deliver the [Memories / JetSetCraft character backlog](docs/MEMORIES-JETSETCRAFT-BACKLOG.md): Grinions, AMYGDALA/Lucy, SCP variants, Honkistas guests, Edgerunners and other favorites, with author lore/socials/credits, rights and native acceptance tracked separately. The linked November 15 index is scoped new work; it does not merge or replace held PR #4. Draft CI and abstract roster logic are not visible game appearances. Continue the existing implementation pass rather than duplicating it.
@@ -9,6 +21,14 @@ Updated 2026-11-07 UTC. This is the maintained Noxviola continuation index. Proj
 ## Current priorities and next actions · 2026-11-07
 
 **Athena is the requested unified home for learning, Engineering Atlas and Feature Foundry. AoA remains unfinished, and the engineering research and implementation goal remains ongoing under Athena.** Migration, a single article, experiment or release does not complete that ongoing goal. Keep Athena and AoA in the working queue. Check the existing work and current owner before starting another pass, then record a concrete result or the exact remaining blocker.
+
+### Portfolio catch-up: shared capability and frontier modernization · 2026-11-24
+
+- [ ] Use the single [Athena portfolio alignment index](https://github.com/Herbertofury/Athena/blob/main/docs/PORTFOLIO-ALIGNMENT.md) to route active work across all 42 repositories. It assigns ordered M0–M4 milestones and links existing local issues. Start with M1 provider/site adapter identity, shared transfer and two-consumer proof, then M2 current stack/reusable runtime tools. Preserve each project's last-good features, native acceptance, portable data and original work records. Do not duplicate the checklist here; update the linked owner/evidence and portfolio status at material checkpoints.
+
+### Athena: shared capability coordination and zero-loss evolution
+
+- [ ] Follow the single authoritative [Athena reusable-package coordination roadmap](https://github.com/Herbertofury/Athena/blob/main/docs/REUSABLE-PACKAGE-COORDINATION.md) and [shared capability index](https://github.com/Herbertofury/Athena/blob/main/guidance/registry/shared-capabilities.json). Extend actual consumer inventory, compare overlapping implementations with equivalent workloads, select and maintain verified shared implementations per compatible target, and preserve unique local features, rollback and portable data. Link evidence and status in Athena rather than duplicating the backlog. Initial source inventory exists; runtime comparison and consumer adoption remain open.
 
 ### Athena: one unified app, current migration priority
 

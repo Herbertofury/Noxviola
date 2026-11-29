@@ -15,6 +15,13 @@ untouched and unmerged. Enderloom and existing browser profiles are not modified
 * `import-enderloom/` is a read-only parser for explicitly selected Enderloom
   JSON. It does not migrate cookies, authentication, or data automatically.
 * `assets/` contains the owner-supplied fox-and-globe icon exports.
+* `cloak/` contains the Rust browser automation, profile, proxy, humanized input,
+  CDP service and verified artifact implementation. The native desktop now uses
+  its shared profile lease and `--portable`, `--user-data-dir`, and `--profile`
+  options to select real engine storage. See its [usage guide](cloak/README.md)
+  and [CloakBrowser parity contract](cloak/PARITY.md) for tested scope and open
+  engine requirements. External CDP compatibility does not make Chromium a Rust
+  engine, and full literal CloakBrowser parity is not claimed.
 
 The Hermes candidate is not ready for ordinary browsing. Upstream reports
 that content processes lack operating-system sandbox restrictions; Windows

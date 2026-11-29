@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "reference_repository": "https://github.com/CloakHQ/CloakBrowser",
+  "reference_commit": "8a5dafd5520f003f4ec646589694f1e943ce83b1",
+  "reference_wrapper_version": "0.7.3",
+  "full_literal_parity": false,
+  "first_party_implementation": "Rust",
+  "pure_rust_browser_engine_verified": false,
+  "validation": {
+    "local_platform": "linux-x86_64",
+    "local_tests_passed": 158,
+    "local_tests_failed": 0,
+    "explicit_browser_tests_pending": 8,
+    "foundation_tests_passed": 70,
+    "native_profile_feature_tests_passed": 35,
+    "native_profile_tests_overlap_default_suite": true,
+    "source_cross_checks": ["windows_gnu_profile_and_containment", "apple_darwin_profile_and_containment"],
+    "evidence_report": "VALIDATION.md",
+    "real_browser_acceptance": "pending",
+    "native_rendered_acceptance": "pending",
+    "hosted_platform_matrix": "not_run",
+    "release_gate": "parity --require-complete exits 3"
+  },
+  "areas": [
+    {"id":"launch","state":"local_process_contracts_passed_browser_acceptance_pending","source":"src/runtime.rs","evidence":"tests/runtime_contract.rs"},
+    {"id":"blocking_rust_api","state":"local_contracts_passed_browser_acceptance_pending","source":"src/blocking.rs","evidence":"tests/blocking_contract.rs"},
+    {"id":"identity_profiles","state":"local_filesystem_and_process_contracts_passed","source":"src/profile.rs","evidence":"tests/profile_contract.rs"},
+    {"id":"proxy_http_https_socks","state":"local_tcp_tls_contracts_passed_browser_routes_pending","source":"src/proxy.rs","evidence":"tests/proxy_contract.rs"},
+    {"id":"geoip","state":"local_contracts_passed_live_egress_and_dataset_pending","source":"src/geoip.rs","evidence":"tests/geoip_contract.rs"},
+    {"id":"humanized_input","state":"planner_contracts_passed_browser_dispatch_pending","source":"src/humanize.rs","evidence":"tests/humanize_contract.rs"},
+    {"id":"cdp_contexts_storage","state":"local_wire_contracts_passed_browser_acceptance_pending","source":"src/automation.rs","evidence":"tests/cdp_contract.rs"},
+    {"id":"cdp_multi_profile_service","state":"local_service_contracts_passed_browser_acceptance_pending","source":"src/server.rs","evidence":"tests/server_contract.rs"},
+    {"id":"signed_artifacts","state":"local_signature_archive_and_tamper_contracts_passed","source":"src/artifact.rs","evidence":"tests/artifact_contract.rs"},
+    {"id":"public_cli","state":"local_process_contracts_passed","source":"src/main.rs","evidence":"tests/cli_contract.rs"},
+    {"id":"fingerprint_engine_surfaces","state":"unimplemented","required":["canvas","webgl","audio","fonts","gpu","hardware","screen","webrtc","network_timing","automation_signals","cdp_input","tls_fingerprint"]},
+    {"id":"engine_extra_controls","state":"unimplemented","required":["portable_cookies","transparent_proxy_doh","speech_voices","storage_quota","closed_shadow_roots","native_extension_parity"]},
+    {"id":"external_integrations","state":"unverified","required":["Playwright","Puppeteer","Selenium","browser_use","Crawl4AI","Crawlee","Scrapling","Stagehand"]},
+    {"id":"native_servo_integration","state":"profile_storage_contracts_passed_rendering_pending","source":"../hermes","evidence":"tests/native_session_contract.rs"},
+    {"id":"complete_upstream_api","state":"partial","required":["full_locator_and_frame_pipeline","all_context_options","all_storage_state_backends","upstream_language_bindings"]},
+    {"id":"end_user_distribution","state":"partial","required":["signed_native_releases","release_channel_service","all_OS_and_architecture_runtime_qualification","widevine_and_fonts"]}
+  ]
+}

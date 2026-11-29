@@ -1,0 +1,765 @@
+use futures_util::{SinkExt, StreamExt};
+use noxviola_cloak::{
+    automation::{
+        Browser, ContextOptions, NavigationOptions, ScreenshotOptions, StorageState, Viewport,
+        WaitUntil,
+    },
+    cdp::{CdpClient, CdpError, CdpOptions},
+};
+use serde_json::{Value, json};
+use std::{sync::Arc, time::Duration};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::{Notify, oneshot},
+};
+use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
+
+type Socket = WebSocketStream<TcpStream>;
+
+async fn listener() -> (TcpListener, String) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "ws://{}/devtools/browser/test",
+        listener.local_addr().unwrap()
+    );
+    (listener, url)
+}
+
+async fn request(socket: &mut Socket) -> Value {
+    loop {
+        match socket.next().await.unwrap().unwrap() {
+            Message::Text(text) => return serde_json::from_str(&text).unwrap(),
+            Message::Ping(value) => socket.send(Message::Pong(value)).await.unwrap(),
+            _ => {}
+        }
+    }
+}
+
+async fn reply(socket: &mut Socket, id: &Value, result: Value) {
+    socket
+        .send(Message::Text(
+            json!({"id": id, "result": result}).to_string().into(),
+        ))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_replies_route_by_id_and_preserve_session() {
+    let (listener, endpoint) = listener().await;
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut socket = accept_async(tcp).await.unwrap();
+        let first = request(&mut socket).await;
+        let second = request(&mut socket).await;
+        assert_eq!(first["sessionId"], "page-one");
+        assert_eq!(second["sessionId"], "page-two");
+        reply(
+            &mut socket,
+            &second["id"],
+            json!({"value": second["params"]["value"]}),
+        )
+        .await;
+        reply(
+            &mut socket,
+            &first["id"],
+            json!({"value": first["params"]["value"]}),
+        )
+        .await;
+        let _ = socket.next().await;
+    });
+    let client = CdpClient::connect(&endpoint, CdpOptions::default())
+        .await
+        .unwrap();
+    let (one, two) = tokio::join!(
+        client.execute("Runtime.evaluate", json!({"value": 1}), Some("page-one")),
+        client.execute("Runtime.evaluate", json!({"value": 2}), Some("page-two")),
+    );
+    assert_eq!(one.unwrap(), json!({"value": 1}));
+    assert_eq!(two.unwrap(), json!({"value": 2}));
+    assert_eq!(client.pending_count(), 0);
+    client.close();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+#[allow(clippy::result_large_err)] // tungstenite fixes the upgrade callback's error type.
+async fn gateway_authentication_uses_a_redacted_upgrade_header() {
+    let (listener, endpoint) = listener().await;
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_hdr_async(
+            tcp,
+            |request: &tokio_tungstenite::tungstenite::handshake::server::Request, response| {
+                assert_eq!(
+                    request.headers()["authorization"],
+                    "Bearer private-gateway-token"
+                );
+                assert!(!request.uri().to_string().contains("private-gateway-token"));
+                Ok(response)
+            },
+        )
+        .await
+        .unwrap();
+        let _ = socket.next().await;
+    });
+    let options = CdpOptions {
+        bearer_token: Some("private-gateway-token".into()),
+        ..CdpOptions::default()
+    };
+    assert!(!format!("{options:?}").contains("private-gateway-token"));
+    let client = CdpClient::connect(&endpoint, options).await.unwrap();
+    client.close();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn protocol_errors_retain_method_code_and_message() {
+    let (listener, endpoint) = listener().await;
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut socket = accept_async(tcp).await.unwrap();
+        let request = request(&mut socket).await;
+        socket.send(Message::Text(json!({"id": request["id"], "error": {"code": -32601, "message": "Method not found", "data": "test"}}).to_string().into())).await.unwrap();
+        let _ = socket.next().await;
+    });
+    let client = CdpClient::connect(&endpoint, CdpOptions::default())
+        .await
+        .unwrap();
+    let error = client
+        .execute("Missing.method", json!({}), None)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error,
+        CdpError::Protocol {
+            method: "Missing.method".into(),
+            code: -32601,
+            message: "Method not found".into(),
+            data: Some(json!("test"))
+        }
+    );
+    client.close();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn web_permission_names_map_to_engine_permissions_in_the_selected_context() {
+    let (listener, endpoint) = listener().await;
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut socket = accept_async(tcp).await.unwrap();
+        let create = request(&mut socket).await;
+        assert_eq!(create["method"], "Target.createBrowserContext");
+        reply(
+            &mut socket,
+            &create["id"],
+            json!({"browserContextId": "isolated"}),
+        )
+        .await;
+        let permissions = request(&mut socket).await;
+        assert_eq!(permissions["method"], "Browser.grantPermissions");
+        assert_eq!(permissions["params"]["browserContextId"], "isolated");
+        assert_eq!(
+            permissions["params"]["permissions"],
+            json!([
+                "audioCapture",
+                "clipboardReadWrite",
+                "localNetwork",
+                "localNetworkAccess",
+                "loopbackNetwork",
+                "videoCapture"
+            ])
+        );
+        reply(&mut socket, &permissions["id"], json!({})).await;
+        let close = request(&mut socket).await;
+        assert_eq!(close["method"], "Target.disposeBrowserContext");
+        reply(&mut socket, &close["id"], json!({})).await;
+        let _ = socket.next().await;
+    });
+    let client = CdpClient::connect(&endpoint, CdpOptions::default())
+        .await
+        .unwrap();
+    let browser = Browser::from_client(client.clone());
+    let context = browser
+        .new_context(ContextOptions {
+            permissions: vec![
+                "camera".into(),
+                "microphone".into(),
+                "clipboard-read".into(),
+                "local-network-access".into(),
+            ],
+            ..ContextOptions::default()
+        })
+        .await
+        .unwrap();
+    context.close().await.unwrap();
+    client.close();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn timeout_cleans_pending_and_late_reply_does_not_poison_next_command() {
+    let (listener, endpoint) = listener().await;
+    let (received_tx, received_rx) = oneshot::channel();
+    let release = Arc::new(Notify::new());
+    let release_server = release.clone();
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut socket = accept_async(tcp).await.unwrap();
+        let first = request(&mut socket).await;
+        received_tx.send(()).unwrap();
+        release_server.notified().await;
+        reply(&mut socket, &first["id"], json!({"late": true})).await;
+        let next = request(&mut socket).await;
+        reply(&mut socket, &next["id"], json!({"ok": true})).await;
+        let _ = socket.next().await;
+    });
+    let client = CdpClient::connect(&endpoint, CdpOptions::default())
+        .await
+        .unwrap();
+    let clone = client.clone();
+    let task = tokio::spawn(async move {
+        clone
+            .execute_with_timeout("Slow.command", json!({}), None, Duration::from_millis(40))
+            .await
+    });
+    received_rx.await.unwrap();
+    assert!(matches!(task.await.unwrap(), Err(CdpError::Timeout { .. })));
+    assert_eq!(client.pending_count(), 0);
+    release.notify_one();
+    assert_eq!(
+        client
+            .execute("Next.command", json!({}), None)
+            .await
+            .unwrap(),
+        json!({"ok": true})
+    );
+    client.close();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelling_a_request_releases_pending_entry_and_capacity() {
+    let (listener, endpoint) = listener().await;
+    let (received_tx, received_rx) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut socket = accept_async(tcp).await.unwrap();
+        let _ = request(&mut socket).await;
+        received_tx.send(()).unwrap();
+        let next = request(&mut socket).await;
+        reply(&mut socket, &next["id"], json!({"ok": true})).await;
+        let _ = socket.next().await;
+    });
+    let options = CdpOptions {
+        in_flight_capacity: 1,
+        ..CdpOptions::default()
+    };
+    let client = CdpClient::connect(&endpoint, options).await.unwrap();
+    let clone = client.clone();
+    let task =
+        tokio::spawn(async move { clone.execute("Cancelled.command", json!({}), None).await });
+    received_rx.await.unwrap();
+    assert_eq!(client.pending_count(), 1);
+    task.abort();
+    let _ = task.await;
+    assert_eq!(client.pending_count(), 0);
+    assert_eq!(
+        client
+            .execute("Next.command", json!({}), None)
+            .await
+            .unwrap(),
+        json!({"ok": true})
+    );
+    client.close();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_context_close_remains_retryable_until_disposal_is_acknowledged() {
+    let (listener, endpoint) = listener().await;
+    let (received_tx, received_rx) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut socket = accept_async(tcp).await.unwrap();
+        let create = request(&mut socket).await;
+        reply(
+            &mut socket,
+            &create["id"],
+            json!({"browserContextId": "context"}),
+        )
+        .await;
+        let first = request(&mut socket).await;
+        assert_eq!(first["method"], "Target.disposeBrowserContext");
+        received_tx.send(()).unwrap();
+        let retry = request(&mut socket).await;
+        assert_eq!(
+            retry["method"], "Target.disposeBrowserContext",
+            "a cancelled close must not report local success without a retry"
+        );
+        assert_ne!(retry["id"], first["id"]);
+        reply(&mut socket, &retry["id"], json!({})).await;
+        let barrier = request(&mut socket).await;
+        assert_eq!(
+            barrier["method"], "Test.barrier",
+            "confirmed close should be idempotent"
+        );
+        reply(&mut socket, &barrier["id"], json!({})).await;
+        let _ = socket.next().await;
+    });
+    let client = CdpClient::connect(&endpoint, CdpOptions::default())
+        .await
+        .unwrap();
+    let context = Browser::from_client(client.clone())
+        .new_context(ContextOptions::default())
+        .await
+        .unwrap();
+    let closing = context.clone();
+    let task = tokio::spawn(async move { closing.close().await });
+    received_rx.await.unwrap();
+    task.abort();
+    let _ = task.await;
+    tokio::time::timeout(Duration::from_secs(2), context.close())
+        .await
+        .unwrap()
+        .unwrap();
+    context.close().await.unwrap();
+    client
+        .execute("Test.barrier", json!({}), None)
+        .await
+        .unwrap();
+    client.close();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_page_close_remains_retryable_until_target_close_is_acknowledged() {
+    let (listener, endpoint) = listener().await;
+    let (received_tx, received_rx) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut socket = accept_async(tcp).await.unwrap();
+        loop {
+            let message = request(&mut socket).await;
+            let result = match message["method"].as_str().unwrap() {
+                "Target.createTarget" => json!({"targetId": "page"}),
+                "Target.attachToTarget" => json!({"sessionId": "session"}),
+                "Target.closeTarget" => {
+                    received_tx.send(()).unwrap();
+                    break;
+                }
+                _ => json!({}),
+            };
+            reply(&mut socket, &message["id"], result).await;
+        }
+        let retry = request(&mut socket).await;
+        assert_eq!(
+            retry["method"], "Target.closeTarget",
+            "a cancelled close must retry the engine operation"
+        );
+        reply(&mut socket, &retry["id"], json!({"success": true})).await;
+        let barrier = request(&mut socket).await;
+        assert_eq!(barrier["method"], "Test.barrier");
+        reply(&mut socket, &barrier["id"], json!({})).await;
+        let _ = socket.next().await;
+    });
+    let client = CdpClient::connect(&endpoint, CdpOptions::default())
+        .await
+        .unwrap();
+    let context = Browser::from_client(client.clone())
+        .default_context(ContextOptions::default())
+        .await
+        .unwrap();
+    let page = context.new_page().await.unwrap();
+    let closing = page.clone();
+    let task = tokio::spawn(async move { closing.close().await });
+    received_rx.await.unwrap();
+    task.abort();
+    let _ = task.await;
+    tokio::time::timeout(Duration::from_secs(2), page.close())
+        .await
+        .unwrap()
+        .unwrap();
+    page.close().await.unwrap();
+    context.close().await.unwrap();
+    client
+        .execute("Test.barrier", json!({}), None)
+        .await
+        .unwrap();
+    client.close();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn connection_loss_fails_all_waiters_without_waiting_for_deadlines() {
+    let (listener, endpoint) = listener().await;
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut socket = accept_async(tcp).await.unwrap();
+        let _ = request(&mut socket).await;
+        let _ = request(&mut socket).await;
+        socket.close(None).await.unwrap();
+    });
+    let client = CdpClient::connect(&endpoint, CdpOptions::default())
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(
+            client.execute("One", json!({}), None),
+            client.execute("Two", json!({}), None)
+        )
+    })
+    .await
+    .unwrap();
+    assert!(matches!(result.0, Err(CdpError::Closed)));
+    assert!(matches!(result.1, Err(CdpError::Closed)));
+    assert_eq!(client.pending_count(), 0);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn event_overflow_is_explicit_and_session_events_are_preserved() {
+    let (listener, endpoint) = listener().await;
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut socket = accept_async(tcp).await.unwrap();
+        let request = request(&mut socket).await;
+        for index in 0..10 {
+            socket.send(Message::Text(json!({"method": "Page.test", "sessionId": "session", "params": {"index": index}}).to_string().into())).await.unwrap();
+        }
+        reply(&mut socket, &request["id"], json!({})).await;
+        let _ = socket.next().await;
+    });
+    let client = CdpClient::connect(
+        &endpoint,
+        CdpOptions {
+            event_capacity: 2,
+            ..CdpOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut events = client.subscribe();
+    client.execute("Emit", json!({}), None).await.unwrap();
+    assert!(matches!(events.recv().await, Err(CdpError::EventLagged(8))));
+    let event = events.recv().await.unwrap();
+    assert_eq!(event.method, "Page.test");
+    assert_eq!(event.session_id.as_deref(), Some("session"));
+    assert_eq!(event.params["index"], 8);
+    client.close();
+    assert_eq!(events.recv().await.unwrap_err(), CdpError::Closed);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn invalid_json_terminates_connection_and_pending_requests() {
+    let (listener, endpoint) = listener().await;
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut socket = accept_async(tcp).await.unwrap();
+        let _ = request(&mut socket).await;
+        socket.send(Message::Text("not JSON".into())).await.unwrap();
+        let _ = socket.next().await;
+    });
+    let client = CdpClient::connect(&endpoint, CdpOptions::default())
+        .await
+        .unwrap();
+    assert!(matches!(
+        client.execute("Command", json!({}), None).await,
+        Err(CdpError::InvalidResponse(_))
+    ));
+    assert!(client.is_closed());
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn last_client_drop_closes_transport_instead_of_leaking_reader_task() {
+    let (listener, endpoint) = listener().await;
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut socket = accept_async(tcp).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), socket.next())
+            .await
+            .unwrap()
+    });
+    let client = CdpClient::connect(&endpoint, CdpOptions::default())
+        .await
+        .unwrap();
+    drop(client);
+    let closed = server.await.unwrap();
+    assert!(
+        closed.is_none()
+            || matches!(closed, Some(Ok(Message::Close(_))))
+            || matches!(closed, Some(Err(_)))
+    );
+}
+
+#[test]
+fn options_reject_incoherent_metrics_and_leaking_proxy_credentials() {
+    let options = ContextOptions {
+        viewport: Some(Viewport {
+            width: 0,
+            height: 600,
+            device_scale_factor: 1.0,
+            mobile: false,
+        }),
+        ..ContextOptions::default()
+    };
+    assert!(options.validate().is_err());
+    let options = ContextOptions {
+        proxy_server: Some("http://private:password@localhost:8080".into()),
+        ..ContextOptions::default()
+    };
+    assert!(options.validate().is_err());
+    let options = ContextOptions {
+        extra_http_headers: [("X-Test".into(), "x\r\nInjected: yes".into())].into(),
+        ..ContextOptions::default()
+    };
+    assert!(options.validate().is_err());
+}
+
+#[tokio::test]
+async fn storage_state_writes_atomically_and_redacts_debug() {
+    let directory = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    let path = directory.path().join("state.json");
+    let state: StorageState = serde_json::from_value(json!({"cookies": [{"name": "session", "value": "private-token", "domain": "example.test", "path": "/"}], "origins": [{"origin": "https://example.test", "localStorage": [{"name": "token", "value": "private-value"}]}]})).unwrap();
+    state.write(&path).await.unwrap();
+    assert_eq!(StorageState::read(&path).await.unwrap(), state);
+    assert!(!format!("{state:?}").contains("private"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o077,
+            0
+        );
+        let link = directory.path().join("link.json");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(state.write(&link).await.is_err());
+        assert_eq!(StorageState::read(&path).await.unwrap(), state);
+    }
+}
+
+/// Actual browser acceptance: deliberately opt-in and always uses a disposable
+/// profile and loopback fixture. This qualifies Rust CDP behavior only; it is
+/// not evidence of a Rust renderer or source-level stealth/fingerprint parity.
+#[tokio::test]
+#[ignore = "set NOXVIOLA_TEST_BROWSER to a browser executable; optionally NOXVIOLA_TEST_NO_SANDBOX=1 for a sandboxed CI host"]
+async fn real_browser_context_storage_input_and_capture() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let executable =
+        std::env::var_os("NOXVIOLA_TEST_BROWSER").expect("NOXVIOLA_TEST_BROWSER is required");
+    let profile = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    let mut command = tokio::process::Command::new(executable);
+    command.args([
+        "--headless=new",
+        "--remote-debugging-port=0",
+        "--remote-debugging-address=127.0.0.1",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-background-networking",
+        "--disable-dev-shm-usage",
+    ]);
+    command.arg(format!("--user-data-dir={}", profile.path().display()));
+    if std::env::var_os("NOXVIOLA_TEST_NO_SANDBOX").is_some() {
+        command.arg("--no-sandbox");
+    }
+    command
+        .arg("about:blank")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut process = command.spawn().unwrap();
+    let stderr = process.stderr.take().unwrap();
+    let mut lines = BufReader::new(stderr).lines();
+    let endpoint = tokio::time::timeout(Duration::from_secs(20), async {
+        let mut diagnostics = Vec::new();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if let Some(endpoint) = line.strip_prefix("DevTools listening on ") {
+                return endpoint.to_owned();
+            }
+            diagnostics.push(line);
+        }
+        panic!(
+            "browser exited before announcing CDP endpoint: {}",
+            diagnostics.join("\n")
+        );
+    })
+    .await
+    .unwrap();
+    let stderr_task =
+        tokio::spawn(async move { while lines.next_line().await.ok().flatten().is_some() {} });
+    let fixture = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", fixture.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = fixture.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut received = Vec::new();
+                let mut bytes = [0; 4096];
+                loop {
+                    let count = stream.read(&mut bytes).await.unwrap();
+                    if count == 0 {
+                        return;
+                    }
+                    received.extend_from_slice(&bytes[..count]);
+                    if received.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let html = "<!doctype html><title>Rust automation fixture</title><style>body{margin:20px}button,input,select{display:block;margin:10px;width:200px;height:35px}</style><input id='name'><input id='agree' type='checkbox'><select id='choice'><option value='a'>A</option><option value='b'>B</option></select><button id='press'>Press</button><script>document.querySelector('#press').onclick=e=>{document.title=e.isTrusted?'Trusted click':'Untrusted click'};</script>";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                    html.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            });
+        }
+    });
+    let browser = Browser::connect(&endpoint).await.unwrap();
+    let context = browser
+        .new_context(ContextOptions {
+            viewport: Some(Viewport {
+                width: 1000,
+                height: 800,
+                device_scale_factor: 1.0,
+                mobile: false,
+            }),
+            timezone: Some("America/Denver".into()),
+            locale: Some("en-US".into()),
+            ..ContextOptions::default()
+        })
+        .await
+        .unwrap();
+    let page = context.new_page().await.unwrap();
+    page.goto(&format!("{origin}/one")).await.unwrap();
+    assert_eq!(page.title().await.unwrap(), "Rust automation fixture");
+    assert_eq!(
+        page.evaluate("Intl.DateTimeFormat().resolvedOptions().timeZone")
+            .await
+            .unwrap(),
+        "America/Denver"
+    );
+    page.locator("#name").fill("Rust ✓").await.unwrap();
+    assert_eq!(
+        page.evaluate("document.querySelector('#name').value")
+            .await
+            .unwrap(),
+        "Rust ✓"
+    );
+    page.locator("#agree").set_checked(true).await.unwrap();
+    assert_eq!(
+        page.locator("#choice")
+            .select_option(&["b".into()])
+            .await
+            .unwrap(),
+        vec!["b"]
+    );
+    page.locator("#press").click().await.unwrap();
+    assert_eq!(page.title().await.unwrap(), "Trusted click");
+    page.evaluate(
+        "localStorage.setItem('answer', '42'); document.cookie='session=rust;path=/'; true",
+    )
+    .await
+    .unwrap();
+    let screenshot = page
+        .screenshot(ScreenshotOptions {
+            full_page: true,
+            ..ScreenshotOptions::default()
+        })
+        .await
+        .unwrap();
+    assert!(screenshot.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let pdf = page.pdf(json!({"printBackground": true})).await.unwrap();
+    assert!(pdf.starts_with(b"%PDF-"));
+    let separate = browser
+        .new_context(ContextOptions::default())
+        .await
+        .unwrap();
+    let separate_page = separate.new_page().await.unwrap();
+    separate_page.goto(&format!("{origin}/two")).await.unwrap();
+    assert_eq!(
+        separate_page
+            .evaluate("localStorage.getItem('answer')")
+            .await
+            .unwrap(),
+        Value::Null
+    );
+    assert_eq!(separate_page.evaluate("document.cookie").await.unwrap(), "");
+    let state = context.storage_state().await.unwrap();
+    assert!(
+        state
+            .cookies
+            .iter()
+            .any(|cookie| cookie["name"] == "session" && cookie["value"] == "rust")
+    );
+    assert!(state.origins.iter().any(|entry| {
+        entry.origin == origin
+            && entry
+                .local_storage
+                .iter()
+                .any(|item| item.name == "answer" && item.value == "42")
+    }));
+    let restored = browser
+        .new_context(ContextOptions {
+            storage_state: Some(state),
+            ..ContextOptions::default()
+        })
+        .await
+        .unwrap();
+    let restored_page = restored.new_page().await.unwrap();
+    restored_page.goto(&format!("{origin}/one")).await.unwrap();
+    assert_eq!(
+        restored_page
+            .evaluate("localStorage.getItem('answer')")
+            .await
+            .unwrap(),
+        "42"
+    );
+    assert_eq!(
+        restored_page
+            .evaluate("document.cookie.includes('session=rust')")
+            .await
+            .unwrap(),
+        true
+    );
+    restored_page
+        .evaluate("localStorage.setItem('answer', 'changed'); true")
+        .await
+        .unwrap();
+    restored_page
+        .goto_with_options(
+            &format!("{origin}/two"),
+            NavigationOptions {
+                wait_until: WaitUntil::DomContentLoaded,
+                ..NavigationOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        restored_page
+            .evaluate("localStorage.getItem('answer')")
+            .await
+            .unwrap(),
+        "changed",
+        "restored storage must not be replayed over later edits"
+    );
+    assert!(
+        page.evaluate("throw new Error('expected failure')")
+            .await
+            .is_err()
+    );
+    context.close().await.unwrap();
+    assert!(page.title().await.is_err());
+    separate.close().await.unwrap();
+    restored.close().await.unwrap();
+    browser.close().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), process.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    stderr_task.await.unwrap();
+    server.abort();
+}

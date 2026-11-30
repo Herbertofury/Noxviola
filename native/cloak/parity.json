@@ -8,11 +8,11 @@
   "pure_rust_browser_engine_verified": false,
   "validation": {
     "local_platform": "linux-x86_64",
-    "local_tests_passed": 217,
+    "local_tests_passed": 218,
     "local_tests_failed": 0,
     "explicit_browser_tests_pending": 11,
     "foundation_tests_passed": 70,
-    "native_profile_feature_tests_passed": 42,
+    "native_profile_feature_tests_passed": 43,
     "native_profile_tests_overlap_default_suite": true,
     "source_cross_checks": [
       "windows_gnu_profile_and_containment",

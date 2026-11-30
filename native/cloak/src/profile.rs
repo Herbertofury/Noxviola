@@ -49,9 +49,7 @@ impl ProfileLease {
         verify_path_identity(&lock, &lock_path)?;
         match lock.try_lock_exclusive() {
             Ok(()) => Ok(Self { path, lock }),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                Err(ProfileError::Busy(path))
-            }
+            Err(error) if lock_contended(&error) => Err(ProfileError::Busy(path)),
             Err(error) => Err(ProfileError::Io(error)),
         }
     }
@@ -86,7 +84,7 @@ impl ProfileLease {
         verify_regular_file(&file)?;
         verify_path_identity(&file, &path)?;
         file.try_lock_exclusive().map_err(|error| {
-            if error.kind() == io::ErrorKind::WouldBlock {
+            if lock_contended(&error) {
                 ProfileError::Busy(self.path.clone())
             } else {
                 ProfileError::Io(error)
@@ -140,6 +138,16 @@ impl Drop for ProfileLease {
     fn drop(&mut self) {
         let _ = FileExt::unlock(&self.lock);
     }
+}
+
+fn lock_contended(error: &io::Error) -> bool {
+    // fs2 uses ERROR_LOCK_VIOLATION on Windows, which std does not classify as
+    // WouldBlock. Compare the library's native code without hiding other I/O
+    // failures behind a Busy result.
+    error.kind() == io::ErrorKind::WouldBlock
+        || error
+            .raw_os_error()
+            .is_some_and(|code| Some(code) == fs2::lock_contended_error().raw_os_error())
 }
 
 fn read_seed(path: &Path) -> Result<FingerprintSeed, ProfileError> {

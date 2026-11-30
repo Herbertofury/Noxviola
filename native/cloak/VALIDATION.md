@@ -28,15 +28,15 @@ storage source. They are distinct from browser-engine acceptance.
 
 | Gate | Result at the expanded checkpoint |
 | --- | --- |
-| Complete native Rust suite | 217 passed, 0 failed; 11 explicit actual-browser gates ignored locally |
-| Native profile dependency path, runtime disabled | 42 passed, 0 failed; overlaps the complete suite |
+| Complete native Rust suite | 218 passed, 0 failed; 11 explicit actual-browser gates ignored locally |
+| Native profile dependency path, runtime disabled | 43 passed, 0 failed; overlaps the complete suite |
 | Strict Clippy, all targets | Passed with warnings denied |
 | Formatting and diff whitespace checks | Passed |
 | Compatibility driver | Source integrity, direct arguments, child exit status and no-interpreter help checks passed |
 | Storage browser payload model | 6 passed using pinned fake-indexeddb 6.2.4 |
 
 The final local aggregate is recorded in `parity.json`; hosted results are updated
-below after their runs finish. The 42 tests of the profile feature configuration
+below after their runs finish. The 43 tests of the profile feature configuration
 must not be added to the full-suite count as independent cases.
 
 The native session tests compile the existing desktop's actual `session.rs` and
@@ -107,6 +107,8 @@ platform and integration issues for a follow-up qualification:
 | --- | --- |
 | macOS license tests rejected the platform's `/var` ancestor alias | Resolve the selected existing parent before creating the private status directory; retain rejection of a linked root and parent traversal |
 | Windows profile acquisition queried a bare verbatim volume prefix | Carry the prefix until its root component forms a real directory; test canonical/standard path aliases, shared locks, seed reopening and preserved engine data |
+| Windows reported an enforced competing lock as generic I/O | Recognize the native error supplied by `fs2::lock_contended_error()` in both lock APIs; retain unrelated I/O errors and verify actual contention/release |
+| Windows normalized `..` out of a traversal-test path before the call | Construct the literal path with `OsString`, assert that `ParentDir` survives, and verify rejection without mutation inside one owned temporary root |
 | A fake browser announced readiness before opening its shutdown FIFO | Open the reader first; a deterministic immediate-close regression failed before the fix and passed after it, with strict shutdown receipts unchanged |
 | Wheel commands stalled because public pages inherited hidden helper behavior | Keep public pages active for compositor acknowledgements, including after another tab opens; keep storage helpers hidden |
 | An empty native file path list left an existing file selection in Chrome | Assign an empty browser `FileList` and dispatch input/change events; retain the real selection-length and file-content assertions |

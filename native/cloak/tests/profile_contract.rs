@@ -805,6 +805,25 @@ fn independent_profiles_use_distinct_files_and_are_concurrently_lockable() {
 }
 
 #[test]
+fn compatibility_locks_report_contention_and_preserve_other_io_failures() {
+    let (_directory, root) = owned_root();
+    let lease = ProfileLease::acquire(&root).unwrap();
+    let held = lease.lock_compatibility_file("session.lock").unwrap();
+    assert!(matches!(
+        lease.lock_compatibility_file("session.lock"),
+        Err(ProfileError::Busy(path)) if path == root
+    ));
+    drop(held);
+    let reopened = lease.lock_compatibility_file("session.lock").unwrap();
+    fs::create_dir(root.join("directory-not-lock")).unwrap();
+    assert!(matches!(
+        lease.lock_compatibility_file("directory-not-lock"),
+        Err(ProfileError::Io(_))
+    ));
+    drop(reopened);
+}
+
+#[test]
 fn unsafe_names_and_parent_traversal_never_create_paths() {
     let (_directory, root) = owned_root();
     for name in [
@@ -827,8 +846,30 @@ fn unsafe_names_and_parent_traversal_never_create_paths() {
             Err(ProfileError::UnsafePath(_))
         ));
     }
-    assert!(ProfileLease::acquire(root.join("..").join("outside")).is_err());
     assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    let inside = root.join("inside");
+    fs::create_dir(&inside).unwrap();
+    // Windows PathBuf::join normalizes parent components for verbatim paths.
+    // Preserve the actual input under test instead of removing '..' before
+    // acquire can inspect it. Both possible locations stay inside our temp root.
+    let mut raw = inside.as_os_str().to_owned();
+    raw.push(std::path::MAIN_SEPARATOR_STR);
+    raw.push("..");
+    raw.push(std::path::MAIN_SEPARATOR_STR);
+    raw.push("outside");
+    let traversal = PathBuf::from(raw);
+    assert!(
+        traversal
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+    );
+    assert!(matches!(
+        ProfileLease::acquire(&traversal),
+        Err(ProfileError::UnsafePath(_))
+    ));
+    assert!(!root.join("outside").exists());
+    assert_eq!(fs::read_dir(&inside).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
 }
 
 #[test]

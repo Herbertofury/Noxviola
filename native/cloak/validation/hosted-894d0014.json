@@ -1,0 +1,475 @@
+{
+  "schema_version": 1,
+  "source_commit": "894d0014c554f70143d0b2bdf5f9a8521ea03b8f",
+  "source_tree": "eb2212728a5ad5918b0f0d275a3ab90e397c1f11",
+  "pull_request": "https://github.com/Herbertofury/Noxviola/pull/19",
+  "rust_toolchain": "1.100.1",
+  "workflow_url": "https://github.com/Herbertofury/Noxviola/actions/runs/46329060308",
+  "native": {
+    "run_id": 46329060308,
+    "commit": "894d0014c554f70143d0b2bdf5f9a8521ea03b8f",
+    "linux": {
+      "job_id": 141554435719,
+      "tests_passed": 218,
+      "tests_failed": 0,
+      "browser_tests_ignored": 11,
+      "profile_tests_passed": 43,
+      "format": "passed",
+      "clippy": "passed",
+      "optimized_build": "passed",
+      "artifact_upload": "passed"
+    },
+    "macos": {
+      "job_id": 141554435781,
+      "tests_passed": 214,
+      "tests_failed": 0,
+      "browser_tests_ignored": 11,
+      "profile_tests_passed": 43,
+      "format": "passed",
+      "clippy": "passed",
+      "optimized_build": "passed",
+      "artifact_upload": "passed"
+    },
+    "windows": {
+      "job_id": 141554435786,
+      "tests_passed": 172,
+      "tests_failed": 0,
+      "browser_tests_ignored": 11,
+      "profile_tests_passed": 40,
+      "format": "passed",
+      "clippy": "passed",
+      "optimized_build": "passed",
+      "artifact_upload": "passed"
+    }
+  },
+  "browser": {
+    "run_id": 46329060308,
+    "job_id": 141554435492,
+    "head_commit": "894d0014c554f70143d0b2bdf5f9a8521ea03b8f",
+    "merge_commit": "7311218",
+    "browser": "158.0.8127.36",
+    "passed": 11,
+    "failed": 0,
+    "ignored": 0,
+    "log_sha256": "68f79e9febb083d170f807e1d13b49f323b8c34644203490c33564b6db23fb98",
+    "gates": [
+      "real_browser_synchronous_storage_screenshot_and_explicit_close",
+      "real_browser_context_storage_input_and_capture",
+      "real_browser_locator_chains_file_inputs_shortcuts_and_state_waits",
+      "concurrent_plans_serialize_and_pre_cancelled_plan_emits_nothing",
+      "explicit_cancellation_and_dropped_future_release_real_keys",
+      "real_keyboard_unicode_typos_double_click_and_wheel",
+      "explicit_close_releases_profile_and_restart_restores_actual_storage",
+      "managed_drop_gracefully_reaps_and_removes_only_ephemeral_profile",
+      "real_server_initializes_remote_contexts_before_page_scripts_and_restores_storage_once",
+      "real_server_reuses_profiles_proxies_cdp_and_enforces_process_budget",
+      "real_browser_indexeddb_roundtrip_into_a_fresh_isolated_context"
+    ]
+  },
+  "retained": {
+    "run_id": 46329060308,
+    "commit": "894d0014c554f70143d0b2bdf5f9a8521ea03b8f",
+    "python": {
+      "job_id": 141554435806,
+      "passed": 779,
+      "deselected": 124
+    },
+    "javascript": {
+      "job_id": 141554435746,
+      "passed": 556,
+      "skipped": 73,
+      "build": "passed",
+      "model_passed": 6
+    },
+    "dotnet": {
+      "job_id": 141554435752,
+      "passed": 523,
+      "skipped": 59,
+      "build": "passed"
+    }
+  },
+  "foundation": {
+    "run_id": 46329060169,
+    "commit": "894d0014c554f70143d0b2bdf5f9a8521ea03b8f",
+    "ubuntu": {
+      "job_id": 141554431132,
+      "tests_passed": 70,
+      "tests_failed": 0,
+      "tests_ignored": 0
+    },
+    "windows": {
+      "job_id": 141554431387,
+      "tests_passed": 70,
+      "tests_failed": 0,
+      "tests_ignored": 0
+    }
+  },
+  "jobs": [
+    {
+      "id": 141554435492,
+      "name": "browser-runtime",
+      "conclusion": "success",
+      "steps": [
+        {
+          "name": "Set up job",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca",
+          "conclusion": "success"
+        },
+        {
+          "name": "Select isolated browser qualification executable",
+          "conclusion": "success"
+        },
+        {
+          "name": "Execute real browser workflow contracts",
+          "conclusion": "success"
+        },
+        {
+          "name": "Post Run actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09",
+          "conclusion": "success"
+        },
+        {
+          "name": "Complete job",
+          "conclusion": "success"
+        }
+      ]
+    },
+    {
+      "id": 141554435719,
+      "name": "contracts (ubuntu-latest)",
+      "conclusion": "success",
+      "steps": [
+        {
+          "name": "Set up job",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run cargo fmt --all -- --check",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run cargo test --locked --all-targets --no-fail-fast",
+          "conclusion": "success"
+        },
+        {
+          "name": "Verify the native profile dependency path",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run cargo clippy --locked --all-targets -- -D warnings",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run cargo build --locked --release",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+          "conclusion": "success"
+        },
+        {
+          "name": "Post Run actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09",
+          "conclusion": "success"
+        },
+        {
+          "name": "Complete job",
+          "conclusion": "success"
+        }
+      ]
+    },
+    {
+      "id": 141554435746,
+      "name": "retained-javascript",
+      "conclusion": "success",
+      "steps": [
+        {
+          "name": "Set up job",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run npm ci --ignore-scripts",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run npm run build",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run npm test",
+          "conclusion": "success"
+        },
+        {
+          "name": "Install the pinned IndexedDB behavior fixture",
+          "conclusion": "success"
+        },
+        {
+          "name": "Verify the native storage browser payload",
+          "conclusion": "success"
+        },
+        {
+          "name": "Post Run actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+          "conclusion": "success"
+        },
+        {
+          "name": "Post Run actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09",
+          "conclusion": "success"
+        },
+        {
+          "name": "Complete job",
+          "conclusion": "success"
+        }
+      ]
+    },
+    {
+      "id": 141554435752,
+      "name": "retained-dotnet",
+      "conclusion": "success",
+      "steps": [
+        {
+          "name": "Set up job",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run dotnet build CloakBrowser.sln -c Release",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run original SDK delegation and behavior contracts",
+          "conclusion": "success"
+        },
+        {
+          "name": "Post Run actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73",
+          "conclusion": "success"
+        },
+        {
+          "name": "Post Run actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09",
+          "conclusion": "success"
+        },
+        {
+          "name": "Complete job",
+          "conclusion": "success"
+        }
+      ]
+    },
+    {
+      "id": 141554435781,
+      "name": "contracts (macos-latest)",
+      "conclusion": "success",
+      "steps": [
+        {
+          "name": "Set up job",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run cargo fmt --all -- --check",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run cargo test --locked --all-targets --no-fail-fast",
+          "conclusion": "success"
+        },
+        {
+          "name": "Verify the native profile dependency path",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run cargo clippy --locked --all-targets -- -D warnings",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run cargo build --locked --release",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+          "conclusion": "success"
+        },
+        {
+          "name": "Post Run actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09",
+          "conclusion": "success"
+        },
+        {
+          "name": "Complete job",
+          "conclusion": "success"
+        }
+      ]
+    },
+    {
+      "id": 141554435786,
+      "name": "contracts (windows-latest)",
+      "conclusion": "success",
+      "steps": [
+        {
+          "name": "Set up job",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run cargo fmt --all -- --check",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run cargo test --locked --all-targets --no-fail-fast",
+          "conclusion": "success"
+        },
+        {
+          "name": "Verify the native profile dependency path",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run cargo clippy --locked --all-targets -- -D warnings",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run cargo build --locked --release",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+          "conclusion": "success"
+        },
+        {
+          "name": "Post Run actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09",
+          "conclusion": "success"
+        },
+        {
+          "name": "Complete job",
+          "conclusion": "success"
+        }
+      ]
+    },
+    {
+      "id": 141554435806,
+      "name": "retained-python",
+      "conclusion": "success",
+      "steps": [
+        {
+          "name": "Set up job",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run python -m pip install -r ../python-requirements.lock",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run python -m pip install --no-deps -e .",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run original Python contracts without licensed-browser cases",
+          "conclusion": "success"
+        },
+        {
+          "name": "Post Run actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
+          "conclusion": "success"
+        },
+        {
+          "name": "Post Run actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09",
+          "conclusion": "success"
+        },
+        {
+          "name": "Complete job",
+          "conclusion": "success"
+        }
+      ]
+    }
+  ],
+  "artifacts": [
+    {
+      "id": 15337795843,
+      "name": "noxviola-cloak-Linux-X64",
+      "bytes": 4514574,
+      "sha256": "42cabfd7815e50b96a78f85c229524ca068c0def10ab64ce6f3b2684a32f8c19",
+      "url": "https://github.com/Herbertofury/Noxviola/actions/runs/46329060308/artifacts/15337795843"
+    },
+    {
+      "id": 15337626715,
+      "name": "noxviola-cloak-macOS-ARM64",
+      "bytes": 4183153,
+      "sha256": "2908b233530145e445218e250a1843d30bccfb68339f7c7e78befa7d846ba39d",
+      "url": "https://github.com/Herbertofury/Noxviola/actions/runs/46329060308/artifacts/15337626715"
+    },
+    {
+      "id": 15336863936,
+      "name": "noxviola-cloak-Windows-X64",
+      "bytes": 4412856,
+      "sha256": "5a38cabae443d678087ed38695954780a5253faf6f894923e712e845f91a5cd7",
+      "url": "https://github.com/Herbertofury/Noxviola/actions/runs/46329060308/artifacts/15336863936"
+    }
+  ],
+  "source_preservation": {
+    "reference_commit": "8a5dafd5520f003f4ec646589694f1e943ce83b1",
+    "files": 249,
+    "bytes": 8180896,
+    "manifest": "../compat/manifest.json",
+    "verified_on": [
+      "Linux X64",
+      "macOS ARM64",
+      "Windows X64"
+    ]
+  },
+  "interpretation": {
+    "profile_tests_overlap_full_suites": true,
+    "platform_counts_overlap_each_other": true,
+    "browser_ignored_in_default_suites_executed_in_separate_job": true,
+    "retained_browser_skips_not_counted_as_passes": true,
+    "browser_engine_scope": "Stock Chrome CDP workflows; selected licensed engine behavior remains explicitly supplied by that engine.",
+    "native_rendered_desktop_milestone": "R7",
+    "pure_rust_engine_conversion_milestone": "R6",
+    "end_user_distribution": "Excluded by owner",
+    "artifacts": "Development qualification archives retained for seven days"
+  }
+}

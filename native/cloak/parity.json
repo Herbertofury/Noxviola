@@ -10,18 +10,14 @@
     "local_platform": "linux-x86_64",
     "local_tests_passed": 218,
     "local_tests_failed": 0,
-    "explicit_browser_tests_pending": 11,
+    "explicit_browser_tests_pending": 0,
     "foundation_tests_passed": 70,
     "native_profile_feature_tests_passed": 43,
     "native_profile_tests_overlap_default_suite": true,
-    "source_cross_checks": [
-      "windows_gnu_profile_and_containment",
-      "apple_darwin_profile_and_containment"
-    ],
     "evidence_report": "VALIDATION.md",
-    "real_browser_acceptance": "pending",
-    "native_rendered_acceptance": "pending",
-    "hosted_platform_matrix": "follow-up qualification for platform paths, compositor input, file selection and remote close ownership",
+    "real_browser_acceptance": "passed_stock_chromium_workflows",
+    "native_rendered_acceptance": "tracked_by_milestone_R7",
+    "hosted_platform_matrix": "passed_linux_macos_windows",
     "release_gate": "parity --require-complete exits 3",
     "published_pull_request": "https://github.com/Herbertofury/Noxviola/pull/19",
     "approved_tree": "fcaee64a7884b732dd232a8ec8241c49aebffdc7",
@@ -35,7 +31,7 @@
       "hosted_tests_passed": 556,
       "hosted_tests_failed": 0,
       "hosted_browser_cases_skipped": 73,
-      "hosted_job": 141548667319
+      "hosted_job": 141554435746
     },
     "retained_python": {
       "local_tests_passed": 775,
@@ -46,7 +42,7 @@
       "hosted_tests_failed": 0,
       "hosted_deselected": 124,
       "hosted_dns_cases_passed": 4,
-      "hosted_job": 141548667643
+      "hosted_job": 141554435806
     },
     "indexeddb_payload_model": {
       "tests_passed": 6,
@@ -59,44 +55,134 @@
       "hosted_tests_passed": 523,
       "hosted_tests_failed": 0,
       "hosted_browser_cases_skipped": 59,
-      "hosted_job": 141548667566
+      "hosted_job": 141554435752
     },
     "retained_sdk_hosted_run": {
-      "id": 46327204151,
-      "commit": "56781199ef99f73a11a623047253c10b8a34114c",
-      "url": "https://github.com/Herbertofury/Noxviola/actions/runs/46327204151"
+      "id": 46329060308,
+      "commit": "894d0014c554f70143d0b2bdf5f9a8521ea03b8f",
+      "url": "https://github.com/Herbertofury/Noxviola/actions/runs/46329060308"
     },
     "hosted_foundation": {
-      "run_id": 46327204026,
-      "commit": "56781199ef99f73a11a623047253c10b8a34114c",
+      "run_id": 46329060169,
+      "commit": "894d0014c554f70143d0b2bdf5f9a8521ea03b8f",
       "ubuntu": {
+        "job_id": 141554431132,
         "tests_passed": 70,
         "tests_failed": 0,
-        "job_id": 141548648729
+        "tests_ignored": 0
       },
       "windows": {
+        "job_id": 141554431387,
         "tests_passed": 70,
         "tests_failed": 0,
-        "job_id": 141548648514
+        "tests_ignored": 0
       }
-    }
+    },
+    "qualified_source_commit": "894d0014c554f70143d0b2bdf5f9a8521ea03b8f",
+    "qualification_record": "validation/hosted-894d0014.json",
+    "hosted_run_id": 46329060308,
+    "hosted_real_browser_tests_passed": 11,
+    "hosted_native": {
+      "run_id": 46329060308,
+      "commit": "894d0014c554f70143d0b2bdf5f9a8521ea03b8f",
+      "linux": {
+        "job_id": 141554435719,
+        "tests_passed": 218,
+        "tests_failed": 0,
+        "browser_tests_ignored": 11,
+        "profile_tests_passed": 43,
+        "format": "passed",
+        "clippy": "passed",
+        "optimized_build": "passed",
+        "artifact_upload": "passed"
+      },
+      "macos": {
+        "job_id": 141554435781,
+        "tests_passed": 214,
+        "tests_failed": 0,
+        "browser_tests_ignored": 11,
+        "profile_tests_passed": 43,
+        "format": "passed",
+        "clippy": "passed",
+        "optimized_build": "passed",
+        "artifact_upload": "passed"
+      },
+      "windows": {
+        "job_id": 141554435786,
+        "tests_passed": 172,
+        "tests_failed": 0,
+        "browser_tests_ignored": 11,
+        "profile_tests_passed": 40,
+        "format": "passed",
+        "clippy": "passed",
+        "optimized_build": "passed",
+        "artifact_upload": "passed"
+      }
+    },
+    "hosted_browser": {
+      "run_id": 46329060308,
+      "job_id": 141554435492,
+      "head_commit": "894d0014c554f70143d0b2bdf5f9a8521ea03b8f",
+      "merge_commit": "7311218",
+      "browser": "158.0.8127.36",
+      "passed": 11,
+      "failed": 0,
+      "ignored": 0,
+      "log_sha256": "68f79e9febb083d170f807e1d13b49f323b8c34644203490c33564b6db23fb98",
+      "gates": [
+        "real_browser_synchronous_storage_screenshot_and_explicit_close",
+        "real_browser_context_storage_input_and_capture",
+        "real_browser_locator_chains_file_inputs_shortcuts_and_state_waits",
+        "concurrent_plans_serialize_and_pre_cancelled_plan_emits_nothing",
+        "explicit_cancellation_and_dropped_future_release_real_keys",
+        "real_keyboard_unicode_typos_double_click_and_wheel",
+        "explicit_close_releases_profile_and_restart_restores_actual_storage",
+        "managed_drop_gracefully_reaps_and_removes_only_ephemeral_profile",
+        "real_server_initializes_remote_contexts_before_page_scripts_and_restores_storage_once",
+        "real_server_reuses_profiles_proxies_cdp_and_enforces_process_budget",
+        "real_browser_indexeddb_roundtrip_into_a_fresh_isolated_context"
+      ]
+    },
+    "qualification_artifacts": [
+      {
+        "id": 15337795843,
+        "name": "noxviola-cloak-Linux-X64",
+        "bytes": 4514574,
+        "sha256": "42cabfd7815e50b96a78f85c229524ca068c0def10ab64ce6f3b2684a32f8c19",
+        "url": "https://github.com/Herbertofury/Noxviola/actions/runs/46329060308/artifacts/15337795843"
+      },
+      {
+        "id": 15337626715,
+        "name": "noxviola-cloak-macOS-ARM64",
+        "bytes": 4183153,
+        "sha256": "2908b233530145e445218e250a1843d30bccfb68339f7c7e78befa7d846ba39d",
+        "url": "https://github.com/Herbertofury/Noxviola/actions/runs/46329060308/artifacts/15337626715"
+      },
+      {
+        "id": 15336863936,
+        "name": "noxviola-cloak-Windows-X64",
+        "bytes": 4412856,
+        "sha256": "5a38cabae443d678087ed38695954780a5253faf6f894923e712e845f91a5cd7",
+        "url": "https://github.com/Herbertofury/Noxviola/actions/runs/46329060308/artifacts/15336863936"
+      }
+    ]
   },
   "areas": [
     {
       "id": "launch",
-      "state": "local_process_contracts_passed_browser_acceptance_pending",
+      "state": "stock_chromium_process_and_browser_contracts_passed",
       "source": "src/runtime.rs",
       "evidence": "tests/runtime_contract.rs"
     },
     {
       "id": "blocking_rust_api",
-      "state": "local_contracts_passed_browser_acceptance_pending",
+      "state": "native_and_stock_chromium_contracts_passed",
       "source": "src/blocking.rs",
       "evidence": "tests/blocking_contract.rs"
     },
     {
       "id": "identity_profiles",
-      "state": "local_filesystem_and_process_contracts_passed",
+      "state": "cross_platform_filesystem_and_process_contracts_passed",
       "source": "src/profile.rs",
       "evidence": "tests/profile_contract.rs"
     },
@@ -114,31 +200,31 @@
     },
     {
       "id": "humanized_input",
-      "state": "planner_contracts_passed_browser_dispatch_pending",
+      "state": "planner_and_stock_chromium_dispatch_contracts_passed",
       "source": "src/humanize.rs",
       "evidence": "tests/humanize_contract.rs"
     },
     {
       "id": "cdp_contexts_storage",
-      "state": "local_wire_contracts_passed_browser_acceptance_pending",
+      "state": "wire_and_stock_chromium_context_storage_contracts_passed",
       "source": "src/automation.rs",
       "evidence": "tests/cdp_contract.rs"
     },
     {
       "id": "cdp_multi_profile_service",
-      "state": "local_service_contracts_passed_browser_acceptance_pending",
+      "state": "stock_chromium_reuse_defaults_and_shutdown_contracts_passed",
       "source": "src/server.rs",
       "evidence": "tests/server_contract.rs"
     },
     {
       "id": "signed_artifacts",
-      "state": "local_signature_archive_and_tamper_contracts_passed",
+      "state": "signature_archive_tamper_and_platform_publication_contracts_passed",
       "source": "src/artifact.rs",
       "evidence": "tests/artifact_contract.rs"
     },
     {
       "id": "public_cli",
-      "state": "local_process_contracts_passed",
+      "state": "cross_platform_process_contracts_passed",
       "source": "src/main.rs",
       "evidence": "tests/cli_contract.rs"
     },
@@ -222,13 +308,13 @@
     },
     {
       "id": "indexeddb_storage",
-      "state": "native_schema_and_browser_script_integration",
+      "state": "stock_chromium_roundtrip_and_schema_contracts_passed",
       "source": "src/storage.rs",
       "evidence": "tests/storage_contract.rs"
     },
     {
       "id": "retained_cli_dispatch",
-      "state": "native_verified_source_driver",
+      "state": "cross_platform_verified_source_driver_contracts_passed",
       "source": "src/compat.rs",
       "evidence": "tests/compat_contract.rs"
     }
@@ -239,7 +325,8 @@
     "excluded": [
       "end_user_distribution"
     ],
-    "rust_conversion_milestones": "compat/conversion-milestones.json"
+    "rust_conversion_milestones": "compat/conversion-milestones.json",
+    "functional_component_carryover": "complete"
   },
   "preserved_source": {
     "functional_components_complete": true,

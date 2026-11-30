@@ -50,6 +50,8 @@ jobs:
             native/cloak/VALIDATION.md
             native/cloak/parity.json
             native/cloak/THIRD_PARTY_NOTICES.md
+            native/cloak/licenses/
+            native/cloak/validation/
           if-no-files-found: error
           retention-days: 7
 

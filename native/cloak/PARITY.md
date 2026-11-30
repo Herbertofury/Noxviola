@@ -92,10 +92,19 @@ info/doctor distinguishes discovering a key from validating its entitlement.
 
 ## Evidence and gates
 
-`VALIDATION.md` records actual test/build results and hosted run links. Native
-wire and process fixtures verify the contracts they exercise. A real stock
-Chromium test verifies its tested browser workflow. Licensed-engine and native
-rendered-desktop qualification remain separate evidence categories.
+Source commit `894d0014c554f70143d0b2bdf5f9a8521ea03b8f` passed all seven jobs in
+[hosted run 46329060308](https://github.com/Herbertofury/Noxviola/actions/runs/46329060308).
+Native contracts passed on Linux (218), macOS (214) and Windows (172), along with
+strict Clippy, formatting and optimized builds on each host. All 11 actual
+Chrome workflows passed. The retained Python, JavaScript and .NET suites passed
+779, 556 and 523 tests respectively; their explicitly skipped engine-dependent
+cases are separately recorded.
+
+`VALIDATION.md` and `validation/hosted-894d0014.json` record actual test/build
+results and job links. Native wire and process fixtures verify the contracts
+they exercise; stock Chrome qualifies the named browser workflows.
+Licensed-engine and native rendered-desktop qualification remain separate
+conversion acceptance categories.
 
 `parity.json` keeps source preservation, native implementation, external engine
 behavior and acceptance distinct. `compat verify` is the source integrity gate.

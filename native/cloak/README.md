@@ -17,8 +17,10 @@ replacement is tracked in
 [compat/conversion-milestones.json](compat/conversion-milestones.json).
 End-user distribution is excluded from this task.
 
-[VALIDATION.md](VALIDATION.md) records completed checks, their limits, and the
-outstanding real-browser and platform gates.
+[VALIDATION.md](VALIDATION.md) records the passed Linux, Windows and macOS gates,
+all 11 real-browser workflows, retained SDK suites and conversion acceptance
+criteria. The exact qualified source and job records are in
+[validation/hosted-894d0014.json](validation/hosted-894d0014.json).
 
 ## Build and run
 

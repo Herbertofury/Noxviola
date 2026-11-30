@@ -5,6 +5,46 @@ Reference: CloakBrowser 0.7.3 at
 [PR #19](https://github.com/Herbertofury/Noxviola/pull/19). The current owner scope
 retains components before Rust conversion and excludes end-user distribution.
 
+## Completed hosted qualification
+
+Implementation commit
+[`894d0014c554f70143d0b2bdf5f9a8521ea03b8f`](https://github.com/Herbertofury/Noxviola/commit/894d0014c554f70143d0b2bdf5f9a8521ea03b8f)
+passed **all seven jobs** in
+[run 46329060308](https://github.com/Herbertofury/Noxviola/actions/runs/46329060308).
+The independent foundation workflow passed both jobs in
+[run 46329060169](https://github.com/Herbertofury/Noxviola/actions/runs/46329060169).
+Exact job IDs, step conclusions, browser gate names and development artifact
+digests are preserved in
+[`validation/hosted-894d0014.json`](validation/hosted-894d0014.json).
+
+| Hosted gate | Verified result |
+| --- | --- |
+| Linux X64 native contracts | 218 passed, 0 failed; separate profile-only configuration 43 passed |
+| macOS ARM64 native contracts | 214 passed, 0 failed; separate profile-only configuration 43 passed |
+| Windows X64 native contracts | 172 passed, 0 failed; separate profile-only configuration 40 passed |
+| Formatting, strict Clippy and optimized CLI build | Passed on all three native platforms |
+| Actual Chrome workflows | 11 passed, 0 failed, 0 ignored on Chrome 158.0.8127.36 |
+| Original Python contracts | 779 passed, 0 failed; 124 slow/browser cases explicitly deselected |
+| Original JavaScript build and contracts | Build passed; 556 passed, 0 failed; 73 browser cases explicitly skipped |
+| Original .NET build and contracts | Build passed; 523 passed, 0 failed; 59 browser cases explicitly skipped |
+| Native IndexedDB payload model | 6 passed, 0 failed, 0 skipped |
+| Native state/controller foundation | 70 passed on each of Linux and Windows |
+
+The eleven browser tests are ignored only in the normal native invocations and
+are all executed in the dedicated browser job. Platform-specific test counts
+vary because Unix process/FIFO fixtures and Windows path fixtures are explicitly
+conditional. Counts use each Cargo target's final summary, excluding nested
+child-process probes. Profile-only cases overlap the full suites and platform
+runs overlap each other; these counts must not be summed as unique cases.
+
+The real browser gates cover synchronous operation, isolated contexts, locator
+chains and file selection, keyboard/Unicode/double-click/multi-page wheel input,
+input cancellation, persistent restart, managed drop, remote defaults before
+author scripts, server close/relaunch and process budgets, and IndexedDB state
+restoration into a fresh context. Development CLI archives were uploaded for
+all three platforms with seven-day retention. End-user distribution remains
+outside this qualification.
+
 ## Source preservation
 
 An independent review checked all **249 tracked upstream files**, totaling
@@ -35,8 +75,8 @@ storage source. They are distinct from browser-engine acceptance.
 | Compatibility driver | Source integrity, direct arguments, child exit status and no-interpreter help checks passed |
 | Storage browser payload model | 6 passed using pinned fake-indexeddb 6.2.4 |
 
-The final local aggregate is recorded in `parity.json`; hosted results are updated
-below after their runs finish. The 43 tests of the profile feature configuration
+The final local aggregate and completed hosted results are recorded in
+`parity.json`. The 43 local tests of the profile feature configuration
 must not be added to the full-suite count as independent cases.
 
 The native session tests compile the existing desktop's actual `session.rs` and
@@ -56,10 +96,11 @@ They do not load the desktop graphics/media stack.
 | .NET | Hosted solution build passed; 523 tests passed, 59 browser cases skipped, 0 failed |
 | Native IndexedDB browser payload | All 6 model tests passed locally and in hosted CI |
 
-The retained SDK results above are from implementation commit `56781199` and
-[workflow run 46327204151](https://github.com/Herbertofury/Noxviola/actions/runs/46327204151).
-The Python job is `141548667643`, JavaScript/storage job `141548667319`, and .NET
-job `141548667566`. The .NET build reported three warnings and zero errors.
+The retained SDK results above are from implementation commit `894d0014` and
+[workflow run 46329060308](https://github.com/Herbertofury/Noxviola/actions/runs/46329060308).
+The Python job is `141554435806`, JavaScript/storage job `141554435746`, and .NET
+job `141554435752`. The preserved .NET source emitted three CS8629 nullable
+warnings and zero build errors.
 
 The first Python run supplied `CLOAKBROWSER_AUTO_UPDATE=false`, which correctly
 changed the behavior of five update tests. Removing that test-run override
@@ -101,7 +142,8 @@ The expanded implementation at `56781199` passed eight of eleven real-browser
 workflows on Chrome **158.0.8127.36**, including both real lifecycle checks,
 synchronous browser use, isolated contexts, remote defaults before page scripts,
 and IndexedDB restoration. Its complete native matrix identified additional
-platform and integration issues for a follow-up qualification:
+platform and integration issues. The completed qualification above verifies the
+following causal repairs:
 
 | Observed issue | Causal correction and regression |
 | --- | --- |
@@ -118,7 +160,7 @@ The existing native foundation regression workflow at `56781199` passed all
 **70 tests on each of Linux and Windows** in
 [run 46327204026](https://github.com/Herbertofury/Noxviola/actions/runs/46327204026).
 
-## Expanded hosted qualification
+## Hosted qualification scope
 
 `.github/workflows/native-cloak.yml` runs:
 
@@ -185,9 +227,7 @@ separate gate from source preservation and stock-browser API acceptance.
 ## Workspace preservation
 
 Work uses one canonical checkout, one Rust toolchain/cache and one Cargo target.
-The execution-host reset removed the prior local workspace; the already published
-approved tree restored it. Subsequent native changes were reconstructed from
-recorded patches and then tested afresh. A passing result from the lost workspace
-was not reused as proof for reconstructed source. Task-owned caches and test
-outputs are excluded from Git; the preserved upstream snapshot is intentional
-source, not a duplicate build environment.
+Task-owned caches and test outputs are excluded from Git; the preserved upstream
+snapshot is intentional source, not a duplicate build environment. The committed
+qualification record identifies the tested source and public CI evidence so
+verification does not depend on retaining a local build cache.

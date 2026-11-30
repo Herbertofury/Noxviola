@@ -1,22 +1,30 @@
 # Noxviola Rust browser automation
 
 `noxviola-cloak` is the Rust implementation of Noxviola's browser automation,
-identity, proxy, input and engine distribution layer. It builds on the existing
-native browser branch. Its external CDP adapter is explicit; no Chromium or
-proprietary CloakBrowser binary is bundled or silently substituted for Servo.
+identity, proxy, input and engine-control layer. It builds on the existing
+native browser branch and includes a checksum-verified compatibility bundle
+that preserves every public functional component from CloakBrowser 0.7.3.
 
-**Full literal CloakBrowser parity is not yet achieved.** See [PARITY.md](PARITY.md)
-and the machine-readable [parity.json](parity.json) for the exact remaining
-engine and acceptance work. Passing control-plane tests is not browser-engine
-fingerprint qualification.
+Use the native Rust API for implemented Rust workflows and the retained Python,
+JavaScript or .NET adapters for the complete upstream SDK surface. The selected
+external engine is explicit. The caller supplies Cloak Chromium and its normal
+license when choosing its source-patched engine behavior. Existing Servo storage
+integration remains available independently.
+
+[PARITY.md](PARITY.md) maps features to their working implementation paths;
+[compat/README.md](compat/README.md) documents the retained adapters. Each
+replacement is tracked in
+[compat/conversion-milestones.json](compat/conversion-milestones.json).
+End-user distribution is excluded from this task.
 
 [VALIDATION.md](VALIDATION.md) records completed checks, their limits, and the
 outstanding real-browser and platform gates.
 
 ## Build and run
 
-Rust 1.100.1 is pinned in `rust-toolchain.toml`. No Python, Node, Electron or .NET
-runtime is required by this crate's application code.
+Rust 1.100.1 is pinned in `rust-toolchain.toml`. The native Rust API and commands
+do not require Python, Node, Electron or .NET. Explicit `compat` commands use the
+corresponding installed interpreter or SDK.
 
 ```sh
 cargo +1.100.1 build --locked --release --manifest-path native/cloak/Cargo.toml
@@ -32,11 +40,35 @@ browser or artifact updates in the background.
 noxviola-cloak profile --root ./noxviola-data/profiles --name work
 noxviola-cloak plan --config launch.json
 noxviola-cloak info --executable /path/to/selected/browser
-noxviola-cloak parity --require-complete
+noxviola-cloak compat verify
+noxviola-cloak parity
 ```
 
-`parity --require-complete` currently exits with status 3. It is a truthful
-release gate, not a command that converts unverified behavior into a pass.
+`parity` reports separate native, retained-source and external-engine coverage.
+`parity --require-complete` additionally enforces the final native-engine
+conversion and acceptance gate. `compat verify` verifies that every retained
+source file matches the pinned upstream snapshot.
+
+## Complete retained SDK and tool surface
+
+The preserved source includes all Python, JavaScript/Playwright,
+JavaScript/Puppeteer and .NET launch APIs, human-action wrappers, SDK delegation,
+account/resolver tools, GeoIP acquisition, media helpers, CDP service, integration
+examples, deployment metadata and original tests. Nothing is dropped because its
+Rust conversion is a later milestone.
+
+```sh
+noxviola-cloak compat --interpreter /path/to/venv/python python info --quick --json
+noxviola-cloak compat --interpreter /path/to/venv/python serve --help
+noxviola-cloak compat js --help
+noxviola-cloak compat dotnet --help
+```
+
+The complete source and language build commands are in
+[compat/README.md](compat/README.md). The Rust driver verifies the source hashes,
+passes arguments without a shell and supervises the retained command's process
+lifetime. Credentials and browser binaries are supplied through the normal
+upstream mechanisms; they are not embedded in the snapshot.
 
 ## One-shot browser jobs
 
@@ -90,8 +122,11 @@ engine fingerprint parity is unverified.
 
 Proxy may be a URL string or an object with `server`, `username`, `password`,
 and `bypass`. The Rust gateway supports HTTP, HTTPS and SOCKS5 upstream proxies,
-including authenticated SOCKS5 with remote DNS. Credentials never enter the
-browser command line. HTTPS upstream certificates and hostnames are verified;
+including authenticated SOCKS5 with remote DNS. This gateway keeps credentials
+off the stock Chromium command line. A selected Cloak engine instead receives
+its normalized native proxy argument, preserving its authenticated proxy,
+SOCKS5 UDP/QUIC and transparent-proxy implementation. Prepared plans and receipts
+remain redacted. HTTPS upstream certificates and hostnames are verified;
 failure never silently switches to a direct connection. Chrome's documented
 proxy bypass behavior still applies to explicitly bypassed destinations.
 
@@ -120,13 +155,17 @@ are excluded from URLs, process arguments and debug output. Non-loopback
 binding requires authentication; request host and origin checks remain active.
 The Rust CDP client accepts the same token through `CdpOptions::bearer_token`.
 
-Raw CDP clients create their own targets. The service therefore rejects page
-defaults it cannot apply to those targets, including viewport, storage state,
-permissions, headers, user agent and media preferences. Apply those settings
-through the connecting client or the Rust `Browser`/`Context` API. Stock
-Chromium locale/timezone/GeoIP defaults are also rejected by `serve`; Cloak
-engine process flags remain available with an explicitly selected external
-Cloak engine. `serve --geoip-database` supplies the local database for that path.
+Raw CDP clients create their own targets. A private target bridge initializes
+supported viewport, screen, storage, permissions, headers, authentication,
+locale/timezone and media settings before author scripts run. It initializes
+storage once per client-created context. Helper targets remain private, and the
+relay coordinates debugger pauses with Playwright/Puppeteer autoattachment.
+Request-ID remapping preserves each client's IDs; a bounded command ledger and
+socket backpressure constrain relay buffering. Client-only `base_url` metadata
+and unknown unsupported settings produce explicit errors.
+
+`serve --geoip-database` supplies the native resolver's database. Cloak's native
+timezone and locale switches remain in the selected external engine process.
 
 Shutdown reports distinguish verified cleanup, forced termination, unsuccessful
 process exits and cleanup failures. An unverified cleanup retains its capacity
@@ -171,7 +210,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 `Browser`, `Context`, `Page` and CSS locators expose navigation, isolated
-contexts/worlds, cookies, storage-state restoration, permissions, viewport,
+contexts/worlds, cookies, localStorage and optional IndexedDB storage-state
+restoration, permissions, viewport,
 locale/timezone, screenshots/PDF, page input, selectors and raw protocol calls.
 The raw `CdpClient` routes concurrent request IDs and reports command deadlines,
 transport failure and event lag explicitly. It does not drop events silently.
@@ -235,7 +275,7 @@ requires an isolated browser executable and always creates fresh profiles:
 
 ```sh
 NOXVIOLA_TEST_BROWSER=/path/to/chrome \
-  cargo +1.100.1 test --locked --manifest-path native/cloak/Cargo.toml --tests -- \
+  cargo +1.100.1 test --locked --manifest-path native/cloak/Cargo.toml --tests --no-fail-fast -- \
   --ignored --nocapture --test-threads=1
 ```
 

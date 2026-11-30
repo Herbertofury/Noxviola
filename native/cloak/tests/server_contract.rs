@@ -182,6 +182,9 @@ fn non_loopback_and_invalid_pool_configuration_fail_before_binding() {
     config.max_sessions = 0;
     assert!(config.validate().is_err());
     config.max_sessions = 1;
+    config.max_in_flight_commands = 0;
+    assert!(config.validate().is_err());
+    config.max_in_flight_commands = 1;
     config.launch.profile = Some(root.path().join("one-shared-profile"));
     assert!(config.validate().is_err());
     config.launch.profile = None;
@@ -190,7 +193,7 @@ fn non_loopback_and_invalid_pool_configuration_fail_before_binding() {
 }
 
 #[test]
-fn server_rejects_target_defaults_that_raw_clients_would_not_inherit() {
+fn server_accepts_supported_target_defaults_and_rejects_unknown_client_options() {
     let root = tempfile::tempdir().unwrap();
     for (field, value) in [
         ("user_agent", serde_json::json!("Test browser")),
@@ -218,20 +221,18 @@ fn server_rejects_target_defaults_that_raw_clients_would_not_inherit() {
         ("has_touch", serde_json::json!(true)),
         ("reduced_motion", serde_json::json!("reduce")),
         ("forced_colors", serde_json::json!("active")),
-        ("base_url", serde_json::json!("https://example.test/")),
     ] {
         let mut config = options(root.path());
         config.launch.options.context =
             serde_json::from_value(serde_json::json!({field: value})).unwrap();
-        let error = config.validate().unwrap_err().to_string();
         assert!(
-            error.contains(&format!("context.{field}")),
-            "missing field-specific error: {error}"
+            config.validate().is_ok(),
+            "target attachment should accept context.{field}"
         );
         config.launch.engine = noxviola_cloak::runtime::EngineKind::CloakChromium;
         assert!(
-            config.validate().is_err(),
-            "engine flags do not make target context defaults apply automatically"
+            config.validate().is_ok(),
+            "the bridge also supports an explicitly selected Cloak engine"
         );
     }
     let mut config = options(root.path());
@@ -242,22 +243,38 @@ fn server_rejects_target_defaults_that_raw_clients_would_not_inherit() {
     );
     config.launch.options.timezone = Some("America/Denver".into());
     config.launch.options.locale = Some("en-US".into());
-    assert!(
-        config
-            .validate()
-            .unwrap_err()
-            .to_string()
-            .contains("timezone")
-    );
+    assert!(config.validate().is_ok());
     config.launch.engine = noxviola_cloak::runtime::EngineKind::CloakChromium;
     assert!(
         config.validate().is_ok(),
         "Cloak process-level timezone/locale flags remain selectable"
     );
+    config
+        .launch
+        .options
+        .context
+        .extra
+        .insert("unknown_policy".into(), serde_json::json!(true));
+    assert!(
+        config
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("context.unknown_policy")
+    );
+    config.launch.options.context.extra.clear();
+    config.launch.options.context.base_url = Some("https://example.test/".into());
+    assert!(
+        config
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("context.base_url")
+    );
 }
 
 #[tokio::test]
-async fn chromium_query_locale_and_timezone_are_rejected_before_launch() {
+async fn chromium_query_defaults_reach_managed_initialization() {
     let root = tempfile::tempdir().unwrap();
     let server = ServerHandle::start(options(root.path())).await.unwrap();
     let http = client();
@@ -270,13 +287,11 @@ async fn chromium_query_locale_and_timezone_are_rejected_before_launch() {
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), 400);
-        let message = response.text().await.unwrap();
-        assert!(message.contains("raw CDP targets"));
+        assert_eq!(response.status(), 502);
     }
     let report = server.shutdown().await.unwrap();
     assert_eq!(report.launched, 0);
-    assert_eq!(report.launch_failures, 0);
+    assert_eq!(report.launch_failures, 3);
 }
 
 #[tokio::test]
@@ -714,4 +729,111 @@ async fn real_server_reuses_profiles_proxies_cdp_and_enforces_process_budget() {
     assert_eq!(report.launched, 4);
     assert_eq!(report.closed, 4);
     assert_eq!(report.launch_failures, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires NOXVIOLA_TEST_BROWSER; real remote target settings and isolated storage bootstrap"]
+async fn real_server_initializes_remote_contexts_before_page_scripts_and_restores_storage_once() {
+    use axum::{Router, http::HeaderMap, response::Html, routing::get};
+    let executable =
+        std::env::var_os("NOXVIOLA_TEST_BROWSER").expect("NOXVIOLA_TEST_BROWSER required");
+    let document = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", document.local_addr().unwrap());
+    let document_router = Router::new().route("/", get(|headers: HeaderMap| async move {
+        let observed = serde_json::json!({"configured": headers.get("x-noxviola").and_then(|value| value.to_str().ok()), "language": headers.get("accept-language").and_then(|value| value.to_str().ok())});
+        Html(format!("<!doctype html><script>window.first = {{width: innerWidth, screenWidth: screen.width, scale: devicePixelRatio, language: navigator.language, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone, saved: localStorage.getItem('saved'), cookie: document.cookie, headers: {observed}}};</script><title>Remote defaults</title>"))
+    }));
+    let document_worker = tokio::spawn(async move {
+        axum::serve(document, document_router).await.unwrap();
+    });
+    let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    let mut launch = LaunchRequest::new(executable, root.path());
+    if std::env::var_os("NOXVIOLA_TEST_NO_SANDBOX").is_some() {
+        launch.options.sandbox = false;
+    }
+    launch.options.locale = Some("fr-FR".into());
+    launch.options.timezone = Some("America/Denver".into());
+    launch.options.context.viewport = Some(noxviola_cloak::config::Viewport {
+        width: 800,
+        height: 600,
+    });
+    launch.options.context.screen = Some(noxviola_cloak::config::Viewport {
+        width: 1440,
+        height: 900,
+    });
+    launch.options.context.device_scale_factor = Some(2.0);
+    launch
+        .options
+        .context
+        .extra_http_headers
+        .insert("X-Noxviola".into(), "applied".into());
+    launch.options.context.storage_state = Some(
+        serde_json::json!({"cookies": [{"name": "saved_cookie", "value": "seeded", "url": origin}], "origins": [{"origin": origin, "localStorage": [{"name": "saved", "value": "seeded"}]}]}),
+    );
+    let server = ServerHandle::start(ServeOptions::new(launch))
+        .await
+        .unwrap();
+    let discovered: Value = client()
+        .get(format!(
+            "http://{}/json/version?seed=remote",
+            server.address()
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let browser = Browser::connect(discovered["webSocketDebuggerUrl"].as_str().unwrap())
+        .await
+        .unwrap();
+    let context = browser.new_context(Default::default()).await.unwrap();
+    let page = context.new_page().await.unwrap();
+    page.goto(&origin).await.unwrap();
+    let observed = page.evaluate("window.first").await.unwrap();
+    assert_eq!(observed["width"], 800);
+    assert_eq!(observed["screenWidth"], 1440);
+    assert_eq!(observed["scale"], 2);
+    assert_eq!(observed["language"], "fr-FR");
+    assert_eq!(observed["timezone"], "America/Denver");
+    assert_eq!(observed["saved"], "seeded");
+    assert!(
+        observed["cookie"]
+            .as_str()
+            .unwrap()
+            .contains("saved_cookie=seeded")
+    );
+    assert_eq!(observed["headers"]["configured"], "applied");
+    assert!(
+        observed["headers"]["language"]
+            .as_str()
+            .unwrap()
+            .starts_with("fr-FR")
+    );
+    page.evaluate("localStorage.setItem('saved', 'changed'); true")
+        .await
+        .unwrap();
+    let second = context.new_page().await.unwrap();
+    second.goto(&origin).await.unwrap();
+    assert_eq!(
+        second.evaluate("window.first.saved").await.unwrap(),
+        "changed",
+        "new targets must not replay initial storage state"
+    );
+    let isolated = browser.new_context(Default::default()).await.unwrap();
+    let third = isolated.new_page().await.unwrap();
+    third.goto(&origin).await.unwrap();
+    assert_eq!(
+        third.evaluate("window.first.saved").await.unwrap(),
+        "seeded"
+    );
+    context.close().await.unwrap();
+    isolated.close().await.unwrap();
+    browser.disconnect();
+    let report = server.shutdown().await.unwrap();
+    assert_eq!(report.closed, 1);
+    assert_eq!(report.cleanup_failures, 0);
+    document_worker.abort();
 }

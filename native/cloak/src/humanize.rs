@@ -355,6 +355,11 @@ pub struct Key {
 }
 
 impl Key {
+    /// Reuse the physical key mapping and report whether Shift is required.
+    pub fn character(ch: char) -> Option<(Self, bool)> {
+        character_key(ch)
+    }
+
     pub fn named(name: &str) -> Result<Self, HumanizeError> {
         let (key, code) = match name {
             "Shift" | "ShiftLeft" => ("Shift", "ShiftLeft"),

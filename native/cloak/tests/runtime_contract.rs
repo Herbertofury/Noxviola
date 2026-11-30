@@ -1,6 +1,8 @@
+#[cfg(target_os = "linux")]
+use noxviola_cloak::runtime::TerminationScope;
 use noxviola_cloak::{
     profile::ProfileLease,
-    runtime::{self, LaunchRequest, ProcessEvent, RuntimeError, TerminationScope},
+    runtime::{self, LaunchRequest, ProcessEvent, RuntimeError},
 };
 use serde_json::json;
 use std::{
@@ -35,6 +37,10 @@ async fn stopped(events: &mut broadcast::Receiver<ProcessEvent>) -> ProcessEvent
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let event = events.recv().await.unwrap();
+            assert!(
+                !matches!(event, ProcessEvent::CleanupUnverified { .. }),
+                "process cleanup was not verified: {event:?}"
+            );
             if matches!(event, ProcessEvent::Stopped { .. }) {
                 break event;
             }
@@ -431,6 +437,83 @@ async fn pre_cancelled_launch_performs_no_filesystem_or_process_work() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn foreground_compatibility_command_returns_its_real_exit_status_after_cleanup() {
+    let root = root();
+    let executable = fixture(root.path(), "exit 17");
+    let status = runtime::run_compat_command(tokio::process::Command::new(executable))
+        .await
+        .unwrap();
+    assert_eq!(status.code(), Some(17));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn dropping_a_foreground_compatibility_caller_still_stops_its_owned_process() {
+    use tokio::io::AsyncBufReadExt;
+    let root = root();
+    let fifo = root.path().join("compatibility-ready");
+    rustix::fs::mkfifoat(
+        rustix::fs::CWD,
+        &fifo,
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+    )
+    .unwrap();
+    let receiver = tokio::net::unix::pipe::OpenOptions::new()
+        .read_write(true)
+        .open_receiver(&fifo)
+        .unwrap();
+    let executable = fixture(
+        root.path(),
+        "printf '%s\\n' \"$$\" > \"$NOXVIOLA_COMPAT_READY\"\nexec sleep 60",
+    );
+    let mut command = tokio::process::Command::new(executable);
+    command.env("NOXVIOLA_COMPAT_READY", &fifo);
+    let task = tokio::spawn(runtime::run_compat_command(command));
+    let mut pid = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::io::BufReader::new(receiver).read_line(&mut pid),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let pid = rustix::process::Pid::from_raw(pid.trim().parse().unwrap()).unwrap();
+    let process = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    tokio::task::spawn_blocking(move || {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        let deadline = std::time::Instant::now() + Duration::from_secs(12);
+        let mut waiting = [PollFd::new(&process, PollFlags::IN)];
+        loop {
+            let remaining = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .expect("supervisor did not stop its process after cancellation");
+            let timeout = Timespec {
+                tv_sec: remaining.as_secs().try_into().unwrap(),
+                tv_nsec: remaining.subsec_nanos().into(),
+            };
+            match poll(&mut waiting, Some(&timeout)) {
+                Err(rustix::io::Errno::INTR) => continue,
+                Ok(count) => {
+                    assert!(
+                        count > 0
+                            && waiting[0]
+                                .revents()
+                                .intersects(PollFlags::IN | PollFlags::HUP)
+                    );
+                    break;
+                }
+                Err(error) => panic!("owned process exit observation failed: {error}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn stock_backend_refuses_binary_only_fingerprint_features_before_process_launch() {
     let root = root();
     let executable = fixture(root.path(), "exit 99");
@@ -447,6 +530,137 @@ async fn stock_backend_refuses_binary_only_fingerprint_features_before_process_l
         Err(broadcast::error::TryRecvError::Closed)
     ));
     assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cloak_vendor_exit_codes_are_reported_after_verified_cleanup() {
+    use noxviola_cloak::{engine::LicenseDenial, runtime::EngineKind};
+    for code in 76..=79 {
+        let root = root();
+        let executable = fixture(root.path(), &format!("exit {code}"));
+        let (tx, mut events) = broadcast::channel(8);
+        let mut req = request(executable, root.path());
+        req.engine = EngineKind::CloakChromium;
+        req.lifecycle = Some(tx);
+        req.options.engine_options.license_key = Some("cb_fixture_secret_key".into());
+        let error = runtime::launch(req)
+            .await
+            .err()
+            .expect("vendor fixture exits");
+        assert!(
+            matches!(&error, RuntimeError::License(denial) if Some(*denial) == LicenseDenial::from_exit_code(code)),
+            "{error}"
+        );
+        assert!(!error.cleanup_unverified());
+        assert!(!format!("{error:?}").contains("cb_fixture"));
+        assert!(!stopped_before_return(&mut events).exists());
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cloak_custom_environment_delivers_key_privately_and_reports_status_denial() {
+    use noxviola_cloak::{engine::LicenseDenial, runtime::EngineKind};
+    let root = root();
+    let record = root.path().join("key-observed-by-fixture");
+    let executable = fixture(
+        root.path(),
+        "for arg do\n case \"$arg\" in *cb_fixture_private*) exit 98;; esac\ndone\n[ \"$NOXVIOLA_KEEP\" = yes ] || exit 98\n[ -z \"${NOXVIOLA_OMIT+x}\" ] || exit 98\nprintf '%s' \"$CLOAKBROWSER_LICENSE_KEY\" > \"$NOXVIOLA_RECORD\"\nprintf '76' > \"$CLOAKBROWSER_LICENSE_STATUS_FILE\"\nexit 1",
+    );
+    let (tx, mut events) = broadcast::channel(8);
+    let mut req = request(executable, root.path());
+    req.engine = EngineKind::CloakChromium;
+    req.lifecycle = Some(tx);
+    req.options.engine_options.license_key = Some("cb_fixture_private".into());
+    req.options.engine_options.env = Some(std::collections::BTreeMap::from([
+        ("NOXVIOLA_KEEP".into(), Some("yes".into())),
+        ("NOXVIOLA_OMIT".into(), None),
+        (
+            "NOXVIOLA_RECORD".into(),
+            Some(record.to_str().unwrap().into()),
+        ),
+    ]));
+    let error = runtime::launch(req)
+        .await
+        .err()
+        .expect("fixture reports denial");
+    assert!(
+        matches!(error, RuntimeError::License(LicenseDenial::SessionLimit)),
+        "{error}"
+    );
+    assert!(!stopped_before_return(&mut events).exists());
+    assert_eq!(
+        std::fs::read_to_string(record).unwrap(),
+        "cb_fixture_private"
+    );
+    assert!(!format!("{error:?}").contains("cb_fixture_private"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stock_engine_exit_code_is_not_mislabelled_as_a_vendor_license_denial() {
+    let root = root();
+    let executable = fixture(root.path(), "exit 77");
+    let (tx, mut events) = broadcast::channel(8);
+    let mut req = request(executable, root.path());
+    req.lifecycle = Some(tx);
+    let error = runtime::launch(req).await.err().expect("fixture exits");
+    assert!(matches!(error, RuntimeError::Startup(_)), "{error}");
+    assert!(!stopped_before_return(&mut events).exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cloak_uses_its_native_proxy_transport_while_stock_uses_the_rust_gateway() {
+    use noxviola_cloak::{config::ProxyConfig, runtime::EngineKind};
+    for kind in [EngineKind::CloakChromium, EngineKind::Chromium] {
+        for scheme in ["socks5", "https"] {
+            let root = root();
+            let record = root.path().join("engine-proxy-argument");
+            let executable = fixture(
+                root.path(),
+                "for arg do\n case \"$arg\" in --proxy-server=*) printf '%s' \"$arg\" > \"$NOXVIOLA_PROXY_RECORD\";; esac\ndone\nexit 99",
+            );
+            let (tx, mut events) = broadcast::channel(8);
+            let mut req = request(executable, root.path());
+            req.engine = kind;
+            req.lifecycle = Some(tx);
+            req.options.proxy = Some(
+                ProxyConfig::parse(&format!(
+                    "{scheme}://fixture%3Duser:fixture%40password%3D@proxy.invalid:1080"
+                ))
+                .unwrap(),
+            );
+            req.options.engine_options.license_key =
+                (kind == EngineKind::CloakChromium).then(|| "cb_fixture_key".into());
+            req.options.engine_options.env = Some(std::collections::BTreeMap::from([(
+                "NOXVIOLA_PROXY_RECORD".into(),
+                Some(record.to_str().unwrap().into()),
+            )]));
+            let error = runtime::launch(req)
+                .await
+                .err()
+                .expect("fixture exits before CDP");
+            assert!(!error.cleanup_unverified(), "{error}");
+            assert!(!format!("{error:?}").contains("fixture@password"));
+            assert!(!format!("{error:?}").contains("fixture%40password"));
+            assert!(!stopped_before_return(&mut events).exists());
+            let argument = std::fs::read_to_string(record).unwrap();
+            if kind == EngineKind::CloakChromium {
+                assert_eq!(
+                    argument,
+                    format!(
+                        "--proxy-server={scheme}://fixture%3Duser:fixture%40password%3D@proxy.invalid:1080"
+                    )
+                );
+            } else {
+                assert!(argument.starts_with("--proxy-server=http://127.0.0.1:"));
+                assert!(!argument.contains("fixture"));
+            }
+        }
+    }
 }
 
 async fn http_fixture() -> (String, tokio::task::JoinHandle<()>) {
@@ -501,7 +715,10 @@ async fn explicit_close_releases_profile_and_restart_restores_actual_storage() {
     assert_eq!(page.evaluate("devicePixelRatio").await.unwrap(), json!(2));
     page.evaluate("localStorage.setItem('noxviola-test','persistent');document.cookie='noxviola_test=durable;Max-Age=3600;Path=/';true").await.unwrap();
     let report = browser.close_with_report().await.unwrap();
-    assert!(report.exited_successfully && !report.forced && !report.temporary_profile_removed);
+    assert!(
+        report.exited_successfully && !report.forced && !report.temporary_profile_removed,
+        "{report:?}"
+    );
     let lease = ProfileLease::acquire(&profile).unwrap();
     drop(lease);
     let browser = runtime::launch(req).await.unwrap();

@@ -12,7 +12,11 @@ pub mod automation;
 pub mod blocking;
 #[cfg(feature = "runtime")]
 pub mod cdp;
+#[cfg(feature = "runtime")]
+pub mod compat;
 pub mod config;
+#[cfg(feature = "runtime")]
+pub mod engine;
 #[cfg(feature = "runtime")]
 pub mod geoip;
 pub mod humanize;
@@ -26,6 +30,8 @@ pub mod proxy;
 pub mod runtime;
 #[cfg(feature = "runtime")]
 pub mod server;
+#[cfg(feature = "runtime")]
+pub mod storage;
 
 #[cfg(feature = "runtime")]
 pub(crate) fn init_tls() {

@@ -1,7 +1,11 @@
 use noxviola_cloak::{
     config::ProxyConfig,
-    geoip::{GeoIpOptions, country_locale, is_public_ip, resolve_exit_ip},
+    geoip::{
+        GeoIpError, GeoIpOptions, country_locale, is_public_ip, parse_timeout_seconds,
+        resolve_exit_ip, resolve_exit_ip_with_timeout,
+    },
 };
+use std::time::Duration;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -106,4 +110,88 @@ async fn failed_proxy_does_not_fall_back_to_direct_network() {
             .await
             .is_err()
     );
+}
+
+#[test]
+fn timeout_values_preserve_fractional_seconds_and_explicit_no_deadline() {
+    assert_eq!(
+        parse_timeout_seconds(Some("0.125")),
+        Some(Duration::from_millis(125))
+    );
+    assert_eq!(
+        parse_timeout_seconds(Some(" 1.5 ")),
+        Some(Duration::from_millis(1500))
+    );
+    assert_eq!(parse_timeout_seconds(Some("0")), None);
+    assert_eq!(parse_timeout_seconds(Some("-3.5")), None);
+    assert_eq!(
+        parse_timeout_seconds(Some("1e-50")),
+        Some(Duration::from_nanos(1))
+    );
+    for value in [
+        None,
+        Some(""),
+        Some("not-a-number"),
+        Some("NaN"),
+        Some("inf"),
+        Some("1e100"),
+    ] {
+        assert_eq!(parse_timeout_seconds(value), Some(Duration::from_secs(20)));
+    }
+}
+
+#[tokio::test]
+async fn explicit_zero_timeout_options_allow_a_complete_successful_request() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/ip", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut bytes = [0; 2048];
+        assert!(socket.read(&mut bytes).await.unwrap() > 0);
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\n1.1.1.1")
+            .await
+            .unwrap();
+    });
+    let ip = tokio::time::timeout(
+        Duration::from_secs(2),
+        resolve_exit_ip(
+            None,
+            &GeoIpOptions {
+                endpoints: vec![endpoint],
+                timeout_seconds: 0,
+            },
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(ip.to_string(), "1.1.1.1");
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn one_fractional_deadline_bounds_a_stalled_echo_service() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/ip", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut bytes = [0; 2048];
+        assert!(socket.read(&mut bytes).await.unwrap() > 0);
+        let mut abandoned = [0; 1];
+        let _ = socket.read(&mut abandoned).await;
+    });
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        resolve_exit_ip_with_timeout(None, &[endpoint], Some(Duration::from_millis(75))),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(GeoIpError::Timeout)));
+    server.await.unwrap();
+    assert!(matches!(
+        resolve_exit_ip_with_timeout(None, &["https://example.org/".into()], Some(Duration::ZERO))
+            .await,
+        Err(GeoIpError::Timeout)
+    ));
 }

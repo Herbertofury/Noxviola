@@ -24,6 +24,8 @@ use tokio_tungstenite::{
 
 #[derive(Debug, Clone, thiserror::Error, PartialEq)]
 pub enum CdpError {
+    #[error(transparent)]
+    License(#[from] crate::engine::LicenseDenial),
     #[error("invalid CDP configuration: {0}")]
     Configuration(String),
     #[error("CDP transport failed: {0}")]
@@ -131,6 +133,7 @@ struct Handle {
     next_id: AtomicU64,
     in_flight: Arc<Semaphore>,
     options: CdpOptions,
+    license_guard: Mutex<Option<crate::engine::LicenseGuard>>,
 }
 
 impl Drop for Handle {
@@ -356,12 +359,35 @@ impl CdpClient {
                 next_id: AtomicU64::new(1),
                 in_flight: Arc::new(Semaphore::new(options.in_flight_capacity)),
                 options,
+                license_guard: Mutex::new(None),
             }),
         })
     }
 
     pub fn is_closed(&self) -> bool {
         self.handle.state.closed.load(Ordering::Acquire)
+    }
+
+    pub fn set_license_guard(&self, guard: crate::engine::LicenseGuard) {
+        *self
+            .handle
+            .license_guard
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(guard);
+    }
+
+    fn check_license(&self) -> Result<()> {
+        if let Some(denial) = self
+            .handle
+            .license_guard
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .and_then(crate::engine::LicenseGuard::denial)
+        {
+            return Err(denial.into());
+        }
+        Ok(())
     }
 
     pub fn pending_count(&self) -> usize {
@@ -418,6 +444,36 @@ impl CdpClient {
     }
 
     pub async fn execute_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+        deadline: Duration,
+    ) -> Result<Value> {
+        let cleanup = matches!(
+            method,
+            "Browser.close"
+                | "Target.closeTarget"
+                | "Target.disposeBrowserContext"
+                | "Target.detachFromTarget"
+                | "Runtime.releaseObject"
+                | "Runtime.releaseObjectGroup"
+                | "Runtime.runIfWaitingForDebugger"
+        ) || (method == "Target.setAutoAttach"
+            && params.get("autoAttach") == Some(&Value::Bool(false)));
+        if !cleanup {
+            self.check_license()?;
+        }
+        let result = self
+            .execute_unchecked(method, params, session_id, deadline)
+            .await;
+        if !cleanup {
+            self.check_license()?;
+        }
+        result
+    }
+
+    async fn execute_unchecked(
         &self,
         method: &str,
         params: Value,
@@ -510,6 +566,17 @@ pub struct EventStream {
 }
 
 impl EventStream {
+    pub fn try_recv(&mut self) -> Result<Option<CdpEvent>> {
+        if *self.shutdown.borrow() {
+            return Err(CdpError::Closed);
+        }
+        match self.receiver.try_recv() {
+            Ok(event) => Ok(Some(event)),
+            Err(broadcast::error::TryRecvError::Empty) => Ok(None),
+            Err(broadcast::error::TryRecvError::Closed) => Err(CdpError::Closed),
+            Err(broadcast::error::TryRecvError::Lagged(count)) => Err(CdpError::EventLagged(count)),
+        }
+    }
     pub async fn recv(&mut self) -> Result<CdpEvent> {
         if *self.shutdown.borrow() {
             return Err(CdpError::Closed);

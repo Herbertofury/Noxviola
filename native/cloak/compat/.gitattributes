@@ -1,0 +1,4 @@
+# Preserve the exact audited bytes on every host; the source manifest hashes
+# upstream blobs, including when a Windows developer has core.autocrlf enabled.
+upstream/** -text
+manifest.json text eol=lf

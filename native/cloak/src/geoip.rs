@@ -23,6 +23,7 @@ pub enum GeoIpError {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GeoIpOptions {
     pub endpoints: Vec<String>,
+    /// Zero disables the resolution deadline, matching the upstream API.
     pub timeout_seconds: u64,
 }
 impl Default for GeoIpOptions {
@@ -42,14 +43,83 @@ pub async fn resolve_exit_ip(
     proxy: Option<&ProxyConfig>,
     options: &GeoIpOptions,
 ) -> Result<IpAddr, GeoIpError> {
+    resolve_exit_ip_with_timeout(
+        proxy,
+        &options.endpoints,
+        (options.timeout_seconds != 0).then(|| Duration::from_secs(options.timeout_seconds)),
+    )
+    .await
+}
+
+/// Parse CloakBrowser's timeout format: finite fractional seconds, with zero or
+/// negative values meaning no deadline. Invalid values keep the 20s default.
+/// The parser is separate from environment access for deterministic callers.
+pub fn parse_timeout_seconds(value: Option<&str>) -> Option<Duration> {
+    let default = Some(Duration::from_secs(20));
+    let Some(seconds) = value.and_then(|value| value.trim().parse::<f64>().ok()) else {
+        return default;
+    };
+    if !seconds.is_finite() {
+        return default;
+    }
+    if seconds <= 0.0 {
+        return None;
+    }
+    Duration::try_from_secs_f64(seconds)
+        .map(|duration| Some(duration.max(Duration::from_nanos(1))))
+        .unwrap_or(default)
+}
+
+/// The Noxviola spelling takes precedence over the upstream compatibility
+/// spelling. Environment values are not logged or included in errors.
+pub fn timeout_from_environment() -> Option<Duration> {
+    let value = std::env::var("NOXVIOLA_GEOIP_TIMEOUT_SECONDS")
+        .or_else(|_| std::env::var("CLOAKBROWSER_GEOIP_TIMEOUT_SECONDS"))
+        .ok();
+    parse_timeout_seconds(value.as_deref())
+}
+
+/// Wrapper-compatible convenience entry point using the standard echo services
+/// and the environment's fractional timeout setting.
+pub async fn resolve_proxy_exit_ip(proxy: Option<&ProxyConfig>) -> Result<IpAddr, GeoIpError> {
+    resolve_exit_ip_with_timeout(
+        proxy,
+        &GeoIpOptions::default().endpoints,
+        timeout_from_environment(),
+    )
+    .await
+}
+
+/// Resolve timezone, locale and the exact egress IP with a caller-selected City
+/// database. The database lookup runs off the asynchronous I/O executor.
+pub async fn resolve_proxy_geo(
+    proxy: Option<&ProxyConfig>,
+    database: impl AsRef<Path>,
+) -> Result<GeoLocation, GeoIpError> {
+    let ip = resolve_proxy_exit_ip(proxy).await?;
+    let database = database.as_ref().to_owned();
+    tokio::task::spawn_blocking(move || lookup_database(&database, ip))
+        .await
+        .map_err(|_| GeoIpError::Database("database worker stopped".into()))?
+}
+
+/// Resolve through the selected proxy under one optional absolute deadline.
+/// None disables the deadline; Some(0) represents an already-expired deadline.
+pub async fn resolve_exit_ip_with_timeout(
+    proxy: Option<&ProxyConfig>,
+    endpoints: &[String],
+    timeout: Option<Duration>,
+) -> Result<IpAddr, GeoIpError> {
     crate::init_tls();
-    if options.timeout_seconds == 0 || options.endpoints.is_empty() {
+    if endpoints.is_empty() {
         return Err(GeoIpError::Configuration);
+    }
+    if timeout == Some(Duration::ZERO) {
+        return Err(GeoIpError::Timeout);
     }
     let mut builder = reqwest::Client::builder()
         .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(options.timeout_seconds));
+        .redirect(reqwest::redirect::Policy::none());
     if let Some(proxy) = proxy {
         let url = proxy
             .authenticated_url()
@@ -63,12 +133,16 @@ pub async fn resolve_exit_ip(
         builder = builder
             .proxy(reqwest::Proxy::all(url.as_str()).map_err(|_| GeoIpError::Configuration)?);
     }
-    for endpoint in &options.endpoints {
+    for endpoint in endpoints {
         let url = url::Url::parse(endpoint).map_err(|_| GeoIpError::Configuration)?;
-        let local_fixture = url.host_str().is_some_and(|host| {
-            host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
-        });
+        let local_fixture = match url.host() {
+            Some(url::Host::Domain("localhost")) => true,
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            _ => false,
+        };
         if (url.scheme() != "https" && !(url.scheme() == "http" && local_fixture))
+            || url.host().is_none()
             || !url.username().is_empty()
             || url.password().is_some()
             || url.fragment().is_some()
@@ -78,7 +152,7 @@ pub async fn resolve_exit_ip(
     }
     let client = builder.build().map_err(|_| GeoIpError::Configuration)?;
     let work = async {
-        for endpoint in &options.endpoints {
+        for endpoint in endpoints {
             let Ok(response) = client.get(endpoint).send().await else {
                 continue;
             };
@@ -110,9 +184,12 @@ pub async fn resolve_exit_ip(
         }
         Err(GeoIpError::Unresolved)
     };
-    tokio::time::timeout(Duration::from_secs(options.timeout_seconds), work)
-        .await
-        .map_err(|_| GeoIpError::Timeout)?
+    match timeout {
+        Some(timeout) => tokio::time::timeout(timeout, work)
+            .await
+            .map_err(|_| GeoIpError::Timeout)?,
+        None => work.await,
+    }
 }
 
 /// Conservative public-address classification; private proxy hosts are never

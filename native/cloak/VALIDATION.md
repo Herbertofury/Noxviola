@@ -1,148 +1,158 @@
-# Rust parity implementation validation
+# Implementation and compatibility validation
 
-Date: November 29, 2026. Reference wrapper: CloakBrowser 0.7.3 at
-`8a5dafd5520f003f4ec646589694f1e943ce83b1`. This is a development checkpoint,
-not a full-parity release. [PARITY.md](PARITY.md) records the remaining product
-and engine requirements.
+Reference: CloakBrowser 0.7.3 at
+`8a5dafd5520f003f4ec646589694f1e943ce83b1`. Publication is tracked in
+[PR #19](https://github.com/Herbertofury/Noxviola/pull/19). The current owner scope
+retains components before Rust conversion and excludes end-user distribution.
 
-## Evidence boundaries
+## Source preservation
 
-Local execution uses Linux x86_64 and Rust 1.100.1. The normal tests use fresh
-synthetic profiles, real filesystem locks and independent child processes,
-loopback HTTP/TLS/SOCKS servers, and local WebSocket CDP fixtures. Those fixtures
-exercise implemented code and transport behavior; they do not establish that a
-rendering engine implements CloakBrowser's source patches.
+An independent review checked all **249 tracked upstream files**, totaling
+**8,180,896 bytes**, against the original commit. Every file's byte count,
+SHA-256 and Git blob hash matched. No original tracked path is missing and there
+are no extra manifest paths. The original SDKs, tests, tools, integration
+examples, build metadata, documentation images and license notices are retained.
 
-The native session contracts compile the actual desktop `session.rs` and execute
-its worker, persistence and lease paths without loading the graphics stack.
-They verify named storage roots, stable identity, exclusive process ownership,
-queued-save completion, linked-path rejection, and renderer lease retention.
-They do not qualify real cookies, authenticated sessions, media or rendering.
+The native source verifier rejects changed or missing files and linked/reparse
+paths. Its tests also exercise direct argument preservation, actual child exit
+status, public CLI verification, and help without interpreter execution.
+Verification covers the preserved source; installed interpreters, dependencies,
+generated builds and the caller's browser are separate inputs.
 
-## Rust implementation checks
+## Local native verification
 
-| Check | Local result |
+The publication suite uses Linux x86_64 and pinned Rust **1.100.1**. Normal tests
+exercise real files and process locks, independent child processes, loopback
+HTTP/TLS/SOCKS servers, WebSocket CDP endpoints and the actual native session
+storage source. They are distinct from browser-engine acceptance.
+
+| Gate | Result at the expanded checkpoint |
 | --- | --- |
-| Complete default-feature crate suite | 158 passed, 0 failed, 8 real-browser tests explicitly ignored |
-| Native profile dependency path, runtime features disabled | 35 passed, 0 failed |
-| Strict Clippy on all host targets | Passed with warnings denied |
-| Rust formatting | Passed |
-| Optimized Linux x86_64 CLI build | Passed; version and parity-gate smoke checks passed |
-| Windows and macOS profile paths and exact containment module/tests | Cross-target strict Clippy passed; execution pending |
+| Complete native Rust suite | 209 passed, 0 failed; 11 explicit actual-browser gates ignored locally |
+| Native profile dependency path, runtime disabled | 42 passed, 0 failed; overlaps the complete suite |
+| Strict Clippy, all targets | Passed with warnings denied |
+| Formatting and diff whitespace checks | Passed |
+| Compatibility driver | Source integrity, direct arguments, child exit status and no-interpreter help checks passed |
+| Storage browser payload model | 6 passed using pinned fake-indexeddb 6.2.4 |
 
-The 35 profile-path tests are a separate feature-configuration gate and overlap
-with the complete suite; they are not counted twice. The suite covers signed
-artifact tampering and archive boundaries, authenticated proxy traffic, exact
-seed persistence, human input plans, concurrent CDP messages, cancellation,
-scoped child-process termination, blocking API ownership and public CLI output.
+The final local aggregate is recorded in `parity.json`; hosted results are updated
+below after their runs finish. The 42 tests of the profile feature configuration
+must not be added to the full-suite count as independent cases.
 
-The local `noxviola-cloak` 0.1.0 executable is 9,789,584 bytes. Its SHA-256 is
-`d0783c5f6823996aa43deb2a6b4ac26f360be6bad0961109ef8a00b68e70ad80`.
-It is an unsigned development CLI build, not a native browser distribution or
-a signed end-user release.
+The native session tests compile the existing desktop's actual `session.rs` and
+exercise queued saves, shutdown/drain, lease ownership and storage isolation.
+They do not load the desktop graphics/media stack.
 
-The first combined run exposed a test that tried to force cleanup uncertainty
-with a one-nanosecond timeout. Cleanup could legitimately finish first. That
-timing assumption was removed: the replacement synchronously reaps only the
-announced test-owned PID before yielding, then verifies the real unverified
-cleanup path and retained profile lock. The corrected case passed six
-independent runs, followed by the complete passing suite.
+## Retained SDK verification
 
-## Existing foundation regression gates
-
-| Suite | Result |
+| Component | Completed local result |
 | --- | --- |
-| `native/core` | 8 passed, 0 failed |
-| `native/import-enderloom` | 5 passed, 0 failed |
-| `native/hermes`, package `talaria-core` | 57 passed, 0 failed |
+| JavaScript package | Original pinned-lockfile build passed |
+| Full original JavaScript suite | 556 passed; 73 browser-dependent cases explicitly skipped |
+| Python suite without live-browser or external-DNS cases | 775 passed; 128 deselected: 124 browser/slow cases and four external-DNS cases |
+| Python update contracts | 65 passed after removing an inappropriate test-run update-freeze environment override |
+| Python and JavaScript CLI entry points | Actual retained CLI help successfully executed through the Rust supervisor |
+| .NET | Build and original tests are included in hosted CI |
 
-These 70 baseline tests include exact unknown-data preservation, corruption and
-recovery rules, import without source mutation, duplicate tabs, 100-tab restore,
-controller event/command behavior and native input forwarding. The underlying
-foundation files were not rewritten by this change.
+The first Python run supplied `CLOAKBROWSER_AUTO_UPDATE=false`, which correctly
+changed the behavior of five update tests. Removing that test-run override
+restored their expected behavior; the retained source was not changed. Four
+Lambda URL-validation cases require public DNS for `example.com`; that DNS
+lookup is unavailable in the local execution environment. Those four original
+tests remain enabled in hosted CI.
 
-## Cross-platform source checks
+The IndexedDB model tests verify tagged-value serialization, null/falsy values,
+Date, BigInt, typed arrays, Map/Set cycles and reference identity, compound indexes,
+empty stores, omitted versus empty state, validation before mutation and an
+aborted transaction after an individual write succeeded. The integrated real
+browser test is separately retained and is not replaced by that model.
 
-The native profile dependency path passes strict Clippy for Windows GNU and
-Apple Darwin targets with runtime features disabled. The exact
-`runtime/process_tree.rs` module and its platform-specific tests also pass
-cross-target strict Clippy through a small temporary harness using the same
-Tokio and pinned platform dependencies. This checks the actual Job Object,
-process-group metadata and exit-notification API integration without
-substituting a mock for the module. These checks are not platform execution or
-complete native desktop builds.
+## Hosted baseline and causal fixes
 
-Windows process ownership pins process-wrap 11.0.0. Its job assignment suspends
-the child until assignment; its wait verifies the job's active-process count.
-The preceding 10.0.1 implementation was rejected during source review because
-its wait could return before job emptiness was established. The production
-dependency graph does not retain that rejected version.
+The originally approved file tree
+`fcaee64a7884b732dd232a8ec8241c49aebffdc7` was published as commit
+`7b543ba0b4e473ef5fb6cee6afcbd6aaa6b9d69e`. The GitHub API changed commit metadata
+while preserving exactly the approved tree from local `aa4fd0dd`.
 
-Unix shutdown receipts explicitly report `unix_process_group` scope. The leader
-identity remains reserved during Linux group verification, PID handles identify
-live members, and a bounded kernel readiness wait observes their exit. A Unix
-group does not contain a descendant that deliberately changes groups. Failure
-to verify termination retains the lease and reports cleanup uncertainty.
+- [Initial native workflow](https://github.com/Herbertofury/Noxviola/actions/runs/46325160875): Linux normal tests, profile feature tests, formatting, Clippy and optimized CLI build passed. Three other paths exposed concrete issues addressed in the expanded implementation.
+- [Initial foundation workflow](https://github.com/Herbertofury/Noxviola/actions/runs/46325180562): the existing native state/controller regression jobs passed on Linux and Windows.
 
-The macOS path uses a scoped process-group inventory, process birth identities
-and bounded `NOTE_EXIT` notifications. It distinguishes an already clean group
-from one requiring forced cleanup. Three native tests cover clean leader exit,
-an exited leader whose real descendant remains alive, and a valid empty
-inventory after a preceding syscall error. A Windows native test
-cancels a job wait while a real descendant survives its leader, then requires
-verified job termination. These platform-specific tests are normal CI tests,
-not ignored browser tests; their actual execution is still pending.
+| Observed issue | Causal correction | Additional evidence |
+| --- | --- | --- |
+| macOS test compile used unavailable `rustix::fs::mkfifoat` | Use the host's supported POSIX `mkfifo` command in the named-pipe fixture | Same cleanup behavior retained; no test removed |
+| Windows artifact publication replaced a competing empty directory | Use pinned `renamest::rename_exclusive`, which calls `MoveFileExW` without replacement/copy flags | Original no-replace test retained; independent source review; no overwrite fallback |
+| Chrome close reported forced cleanup after its leader exited | Wait for owned helper exit events during the graceful phase, before bounded forced cleanup | Real FIFO-gated descendant test; retained strict browser close assertion |
+| A process disappeared during Linux inventory | Treat `ESRCH`, like `ENOENT`, as observed disappearance | Runtime suite repeated successfully; other errors still fail verification |
 
-## Task preservation and cleanup
+The initial real Chrome run completed synchronous storage and screenshot work,
+then failed its strict successful/unforced close assertion. That failure is
+retained as evidence; fixture results do not retroactively turn it into a pass.
+The updated hosted workflow reruns the complete real-browser suite with
+`--no-fail-fast`, so every independent browser gate can report its result.
 
-The implementation remains in one canonical Git checkout on its task branch.
-Generated outputs use one shared Cargo target and cache. The redundant
-task-owned target directory (473,845,760 allocated bytes) and an unused duplicate
-toolchain (653,434,880 allocated bytes) were removed after verifying ownership
-and lack of active use. The pinned toolchain, cross-target libraries, shared
-cache, reference checkout and current build outputs are retained for continued
-work. Source, unpublished commits, existing project files and user profiles
-were preserved. These measurements describe removed allocated file storage,
-not a whole-machine free-space benchmark.
+## Expanded hosted qualification
 
-## Real browser and native desktop acceptance
+`.github/workflows/native-cloak.yml` runs:
 
-The explicit browser suite contains eight tests: CDP storage/input/export,
-three human-input paths, persistent and disposable runtime ownership,
-multi-profile service behavior, and synchronous Rust storage/screenshot/close.
-They require `NOXVIOLA_TEST_BROWSER` and fresh isolated profiles.
+- Native contracts, profile-only configuration, formatting, strict Clippy and
+  optimized CLI builds on Linux, Windows and macOS.
+- All 11 actual-browser workflow tests on an isolated installed Chrome using
+  fresh temporary profiles.
+- The original Python contracts, including the four DNS cases.
+- The original JavaScript build/tests and the native storage payload model tests.
+- The original .NET build and SDK delegation/behavior tests.
 
-The local browser attempt used official Chrome for Testing 158.0.8127.88. The
-downloaded archive SHA-256 was
-`59e3b43f8b3aaa292238fbdcfb36a93127debd53e212510dcdc2cc8812b4b57e`.
-Chrome failed during process-singleton startup with
-`socket() failed: Operation not permitted`, before publishing a CDP endpoint.
-No browser assertion passed in that attempt. The operating-system restriction
-was not bypassed.
+A host or browser that fails to start causes a failure. Tests requiring a
+licensed Cloak engine remain explicitly identified by the preserved SDKs; no key
+or browser binary is committed or substituted. The standard hosted browser job
+qualifies stock-Chromium CDP workflows, not Cloak's proprietary engine patches.
 
-The local desktop dependency preflight found no GStreamer, Fontconfig, Wayland
-or X11 development packages through `pkg-config`. A complete Servo/Slint desktop
-build and rendered native acceptance are not claimed by this checkpoint.
+## Process and state guarantees exercised
 
-`.github/workflows/native-cloak.yml` prepares Linux, Windows and macOS contract,
-formatting, Clippy and CLI build jobs, plus an explicit real-browser job. None
-of those hosted jobs has run for this unpublished branch. The native platform
-matrix and the eight browser tests remain open until their actual results are
-recorded.
+Unix process groups keep the leader identity reserved while observing live
+members through pidfds or kqueue. Windows uses a suspended-before-assignment Job
+Object and verifies its active process count. Graceful close allows helper exit;
+forced cleanup remains bounded. Unverified cleanup retains the profile lease
+and reports uncertainty. A Unix descendant that deliberately leaves the owned
+process group is outside that containment scope.
+
+The retained-command runner uses the same owned supervisor. Tests verify the
+actual exit code, cleanup when its caller is cancelled, and argument fidelity.
+Unix interruption is forwarded through the reserved group identity; Windows
+uses the owned job rather than claiming unsupported console-signal delivery.
+
+Storage restores once per isolated context. Internal helper pages remain hidden
+from remote clients, including a second client that independently pauses them.
+The relay fixture uses a one-command budget to verify that internal resume traffic
+cannot deadlock behind client backpressure. The native browser gates additionally
+check settings before first author script, cross-context isolation, locator/key/
+file actions, and IndexedDB round-trip through the public Context API.
 
 ## Reproduction
 
-Run from `native/cloak` with the pinned toolchain:
+From `native/cloak` with the pinned toolchain:
 
 ```sh
-cargo test --locked --all-targets
+cargo test --locked --all-targets --no-fail-fast
 cargo test --locked --no-default-features --lib --test profile_contract --test native_profile_contract --test native_session_contract
 cargo clippy --locked --all-targets -- -D warnings
 cargo fmt --all -- --check
 cargo build --locked --release
-NOXVIOLA_TEST_BROWSER=/path/to/isolated/chrome cargo test --locked --tests -- --ignored --nocapture --test-threads=1
+NOXVIOLA_TEST_BROWSER=/path/to/chrome cargo test --locked --tests --no-fail-fast -- --ignored --nocapture --test-threads=1
+cargo run --locked -- compat verify
 ```
 
-The executable's `parity --require-complete` command intentionally exits 3 while
-the required engine and runtime acceptance remains incomplete. A successful
-build or test fixture cannot change that release gate to true.
+Retained language commands and the exact dependency setup are documented in
+`compat/README.md`. The machine-readable conversion gates remain in
+`compat/conversion-milestones.json`; final native-engine qualification is a
+separate gate from source preservation and stock-browser API acceptance.
+
+## Workspace preservation
+
+Work uses one canonical checkout, one Rust toolchain/cache and one Cargo target.
+The execution-host reset removed the prior local workspace; the already published
+approved tree restored it. Subsequent native changes were reconstructed from
+recorded patches and then tested afresh. A passing result from the lost workspace
+was not reused as proof for reconstructed source. Task-owned caches and test
+outputs are excluded from Git; the preserved upstream snapshot is intentional
+source, not a duplicate build environment.

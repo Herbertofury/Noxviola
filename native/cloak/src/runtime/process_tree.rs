@@ -147,6 +147,11 @@ impl OwnedChild {
 
     #[cfg(unix)]
     fn kill_group(&mut self) -> io::Result<()> {
+        self.signal_group(rustix::process::Signal::KILL)
+    }
+
+    #[cfg(unix)]
+    fn signal_group(&mut self, signal: rustix::process::Signal) -> io::Result<()> {
         if self.reaped {
             return Err(io::Error::other(
                 "owned leader identity is no longer reserved",
@@ -154,9 +159,22 @@ impl OwnedChild {
         }
         #[cfg(not(any(target_os = "openbsd", target_os = "redox")))]
         let _ = self.leader_exit_observed()?;
-        match rustix::process::kill_process_group(self.group(), rustix::process::Signal::KILL) {
+        match rustix::process::kill_process_group(self.group(), signal) {
             Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
             Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Forward a foreground interruption to our Unix group. Windows cancels
+    /// through its owned job; it does not claim console-signal delivery.
+    pub(super) fn interrupt(&mut self) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            self.signal_group(rustix::process::Signal::INT)
+        }
+        #[cfg(not(unix))]
+        {
+            self.child.start_kill()
         }
     }
 
@@ -174,6 +192,47 @@ impl OwnedChild {
         {
             self.child.start_kill()
         }
+    }
+
+    /// Wait for the reserved leader and remaining owned members to finish
+    /// naturally. Browser.close may let the leader exit before its helpers.
+    /// This phase observes exit events only; it never sends a termination signal.
+    pub(super) async fn observe_group_exit(
+        &mut self,
+        deadline: tokio::time::Instant,
+    ) -> io::Result<()> {
+        self.observe_exit().await?;
+        #[cfg(target_os = "linux")]
+        loop {
+            let group = self.pid;
+            let members = tokio::task::spawn_blocking(move || live_group_members(group))
+                .await
+                .map_err(io::Error::other)??;
+            if members.is_empty() {
+                break;
+            }
+            let deadline = deadline.into_std();
+            tokio::task::spawn_blocking(move || wait_members_exit(members, group, deadline, false))
+                .await
+                .map_err(io::Error::other)??;
+        }
+        #[cfg(target_os = "macos")]
+        loop {
+            let group = self.pid;
+            let deadline = deadline.into_std();
+            let watches = tokio::task::spawn_blocking(move || watch_macos_members(group, deadline))
+                .await
+                .map_err(io::Error::other)??;
+            if watches.is_empty() {
+                break;
+            }
+            tokio::task::spawn_blocking(move || wait_macos_members(watches, deadline))
+                .await
+                .map_err(io::Error::other)??;
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = deadline;
+        Ok(())
     }
 
     pub(super) async fn stop_and_verify(
@@ -202,9 +261,11 @@ impl OwnedChild {
                 self.kill_group()?;
                 forced = true;
                 let deadline = deadline.into_std();
-                tokio::task::spawn_blocking(move || wait_members_exit(members, group, deadline))
-                    .await
-                    .map_err(io::Error::other)??;
+                tokio::task::spawn_blocking(move || {
+                    wait_members_exit(members, group, deadline, true)
+                })
+                .await
+                .map_err(io::Error::other)??;
                 // Rescan only after observed process exits to account for a
                 // fork racing the initial group signal; there is no timer poll.
             }
@@ -313,6 +374,13 @@ struct Member {
 }
 
 #[cfg(target_os = "linux")]
+fn process_disappeared(error: &io::Error) -> bool {
+    // procfs can report ESRCH after an entry was opened but its task exited
+    // before the metadata read. It is the same snapshot race as ENOENT.
+    error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(target_os = "linux")]
 fn stat_member(pid: u32) -> io::Result<(u32, u8, u64)> {
     let text = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
     let (_, fields) = text
@@ -358,7 +426,7 @@ fn live_group_members(group: u32) -> io::Result<Vec<Member>> {
                 members.push(Member { pid, start_time });
             }
             Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) if process_disappeared(&error) => {}
             Err(error) => return Err(error),
         }
     }
@@ -366,7 +434,11 @@ fn live_group_members(group: u32) -> io::Result<Vec<Member>> {
 }
 
 #[cfg(target_os = "linux")]
-fn member_handle(member: Member, group: u32) -> io::Result<Option<rustix::fd::OwnedFd>> {
+fn member_handle(
+    member: Member,
+    group: u32,
+    terminate: bool,
+) -> io::Result<Option<rustix::fd::OwnedFd>> {
     use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
     let pid =
         Pid::from_raw(member.pid as i32).ok_or_else(|| io::Error::other("invalid group member"))?;
@@ -386,12 +458,14 @@ fn member_handle(member: Member, group: u32) -> io::Result<Option<rustix::fd::Ow
             }
         }
         Ok(_) => return Ok(None),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if process_disappeared(&error) => return Ok(None),
         Err(error) => return Err(error),
     }
-    match pidfd_send_signal(&fd, Signal::KILL) {
-        Ok(()) | Err(rustix::io::Errno::SRCH) => {}
-        Err(error) => return Err(error.into()),
+    if terminate {
+        match pidfd_send_signal(&fd, Signal::KILL) {
+            Ok(()) | Err(rustix::io::Errno::SRCH) => {}
+            Err(error) => return Err(error.into()),
+        }
     }
     Ok(Some(fd))
 }
@@ -401,11 +475,12 @@ fn wait_members_exit(
     members: Vec<Member>,
     group: u32,
     deadline: std::time::Instant,
+    terminate: bool,
 ) -> io::Result<()> {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
     let handles = members
         .into_iter()
-        .map(|member| member_handle(member, group))
+        .map(|member| member_handle(member, group, terminate))
         .collect::<io::Result<Vec<_>>>()?
         .into_iter()
         .flatten()
@@ -624,6 +699,65 @@ fn wait_macos_members(watches: Vec<MacExitWatch>, deadline: std::time::Instant) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn graceful_group_drain_preserves_a_live_helper_until_its_exit_event() {
+        use std::{io::Write, time::Duration};
+        let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        let fifo = root.path().join("helper-gate");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut gate = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&fifo)
+            .unwrap();
+        let done = root.path().join("helper-completed");
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                "(read token; printf '%s' \"$token\" > \"$2\") < \"$1\" & exit 0",
+                "fixture",
+            ])
+            .arg(&fifo)
+            .arg(&done);
+        let mut child = OwnedChild::spawn(command).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), child.observe_exit())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !done.exists(),
+            "the helper is still gated after the leader exited"
+        );
+        let release = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            gate.write_all(b"completed\n").unwrap();
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        tokio::time::timeout_at(deadline, child.observe_group_exit(deadline))
+            .await
+            .unwrap()
+            .unwrap();
+        release.await.unwrap();
+        let (status, forced) =
+            tokio::time::timeout_at(deadline, child.stop_and_verify(true, deadline))
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(
+            status.success() && !forced,
+            "natural helper completion must remain graceful"
+        );
+        assert_eq!(std::fs::read_to_string(done).unwrap(), "completed");
+    }
 
     #[cfg(target_os = "macos")]
     #[tokio::test]

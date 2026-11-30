@@ -919,11 +919,19 @@ fn publish_noreplace(source: &Path, destination: &Path) -> Result<(), ArtifactEr
     }
     #[cfg(windows)]
     {
-        fs::rename(source, destination).map_err(|error| {
-            if matches!(
-                error.kind(),
-                io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
-            ) {
+        // Modern Windows std::fs::rename may replace an existing empty
+        // directory. Use the native no-replace operation, without a racy
+        // existence check or the library's non-atomic fallback.
+        renamest::rename_exclusive(source, destination).map_err(|error| {
+            // Windows can report access denied for an existing directory.
+            // This check only classifies an already-failed no-replace call;
+            // it never decides whether an overwriting rename is allowed.
+            if error.kind() == io::ErrorKind::AlreadyExists
+                || (matches!(
+                    error.kind(),
+                    io::ErrorKind::PermissionDenied | io::ErrorKind::DirectoryNotEmpty
+                ) && fs::symlink_metadata(destination).is_ok())
+            {
                 ArtifactError::ExistingInstallation
             } else {
                 ArtifactError::Io(error)

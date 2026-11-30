@@ -114,6 +114,10 @@ impl Fixture {
                                         let event = json!({"method":"Page.lifecycleEvent","sessionId":request["sessionId"],"params":{"frameId":"frame","loaderId":"loader","name":"load"}});
                                         if socket.send(Message::Text(event.to_string().into())).await.is_err() { break; }
                                     }
+                                    if method == "Test.emitEvent" {
+                                        let event = json!({"method":request["params"]["method"],"sessionId":request["sessionId"],"params":request["params"]["params"]});
+                                        if socket.send(Message::Text(event.to_string().into())).await.is_err() { break; }
+                                    }
                                     if method == "Browser.close" {
                                         if let Some(hook) = state.close_hook.lock().unwrap().take() { hook(); }
                                         let _ = socket.close(None).await;
@@ -194,7 +198,9 @@ impl Drop for Fixture {
 
 fn wire_result(state: &WireState, request: &Value) -> Value {
     match request["method"].as_str().unwrap() {
-        "Browser.getVersion" => json!({"product":"WireFixture/1.0","protocolVersion":"1.3"}),
+        "Browser.getVersion" => {
+            json!({"product":"WireFixture/1.0","protocolVersion":"1.3","userAgent":"WireFixture/1.0"})
+        }
         "Target.createBrowserContext" => {
             json!({"browserContextId":format!("context-{}",state.sequence.fetch_add(1,Ordering::AcqRel))})
         }
@@ -229,7 +235,7 @@ fn wire_result(state: &WireState, request: &Value) -> Value {
                 json!("Synchronous fixture")
             } else if expression == "document.documentElement.outerHTML" {
                 json!("<html><title>Synchronous fixture</title></html>")
-            } else if expression.starts_with("document.querySelectorAll(") {
+            } else if expression.contains("querySelectorAll(") && expression.ends_with(".length") {
                 json!(2)
             } else if expression.contains("return element.textContent") {
                 json!("wire element")
@@ -266,6 +272,127 @@ fn owned_root() -> tempfile::TempDir {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.task/test-blocking");
     std::fs::create_dir_all(&root).unwrap();
     tempfile::tempdir_in(root.canonicalize().unwrap()).unwrap()
+}
+
+#[test]
+fn synchronous_context_controls_and_origin_scoped_auth_keep_running_between_calls() {
+    use blocking::{HttpCredentials, HttpCredentialsSend, Viewport};
+    let fixture = Fixture::start();
+    let browser = fixture.connect();
+    let credentials = HttpCredentials {
+        username: "private-user".into(),
+        password: "private-password".into(),
+        origin: Some("https://protected.example".into()),
+        send: HttpCredentialsSend::Always,
+    };
+    let context = browser
+        .new_context(ContextOptions {
+            viewport: Some(Viewport {
+                width: 800,
+                height: 600,
+                device_scale_factor: 2.0,
+                mobile: false,
+            }),
+            screen: Some(noxviola_cloak::config::Viewport {
+                width: 1920,
+                height: 1080,
+            }),
+            contrast: Some("more".into()),
+            bypass_csp: true,
+            block_service_workers: true,
+            http_credentials: Some(credentials.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        context.options().http_credentials.as_ref(),
+        Some(&credentials)
+    );
+    assert!(!format!("{:?}", context.options()).contains("private-"));
+    let page = context.new_page().unwrap();
+    let metrics = fixture.wait_for("Emulation.setDeviceMetricsOverride");
+    assert_eq!(metrics["params"]["screenWidth"], 1920);
+    assert_eq!(metrics["params"]["screenHeight"], 1080);
+    let media = fixture.wait_for("Emulation.setEmulatedMedia");
+    assert!(
+        media["params"]["features"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"name":"prefers-contrast","value":"more"}))
+    );
+    assert_eq!(
+        fixture.wait_for("Page.setBypassCSP")["params"]["enabled"],
+        true
+    );
+    assert_eq!(
+        fixture.wait_for("Network.setBypassServiceWorker")["params"]["bypass"],
+        true
+    );
+    assert!(
+        fixture.wait_for("Page.addScriptToEvaluateOnNewDocument")["params"]["source"]
+            .as_str()
+            .unwrap()
+            .contains("ServiceWorkerContainer")
+    );
+    assert_eq!(
+        fixture.wait_for("Fetch.enable")["params"]["handleAuthRequests"],
+        true
+    );
+    let challenge = |id: &str, origin: &str, source: &str| {
+        page.execute("Test.emitEvent", json!({"method":"Fetch.authRequired","params":{
+            "requestId":id,"authChallenge":{"origin":origin,"source":source,"scheme":"basic","realm":"fixture"}
+        }})).unwrap();
+        fixture.wait_for("Fetch.continueWithAuth")["params"]["authChallengeResponse"].clone()
+    };
+    let response = challenge("allowed", "https://protected.example", "Server");
+    assert_eq!(response["response"], "ProvideCredentials");
+    assert_eq!(response["username"], "private-user");
+    assert_eq!(response["password"], "private-password");
+    assert_eq!(
+        challenge("allowed", "https://protected.example", "Server")["response"],
+        "CancelAuth"
+    );
+    assert_eq!(
+        challenge("different", "https://unrelated.example", "Server"),
+        json!({"response":"Default"})
+    );
+    assert_eq!(
+        challenge("proxy", "https://protected.example", "Proxy"),
+        json!({"response":"Default"})
+    );
+    for (id, url, expected) in [
+        ("preemptive", "https://protected.example/path", true),
+        ("outside", "https://unrelated.example/path", false),
+    ] {
+        page.execute(
+            "Test.emitEvent",
+            json!({"method":"Fetch.requestPaused","params":{
+                "requestId":id,"networkId":id,"request":{"url":url,"headers":{"X-Test":"kept"}}
+            }}),
+        )
+        .unwrap();
+        let request = fixture.wait_for("Fetch.continueRequest");
+        assert_eq!(request["params"]["requestId"], id);
+        let auth = request["params"]["headers"].as_array().and_then(|headers| {
+            headers
+                .iter()
+                .find(|header| header["name"] == "Authorization")
+        });
+        assert_eq!(auth.is_some(), expected);
+        if let Some(auth) = auth {
+            assert_eq!(
+                auth["value"],
+                format!(
+                    "Basic {}",
+                    base64::engine::general_purpose::STANDARD
+                        .encode("private-user:private-password")
+                )
+            );
+        }
+    }
+    page.close().unwrap();
+    context.close().unwrap();
+    browser.close().unwrap();
 }
 
 #[test]
@@ -402,6 +529,74 @@ fn cloned_pages_and_locators_retain_parents_until_ordered_final_cleanup() {
                 .unwrap()
     );
     assert_eq!(fixture.state.connections.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn chained_locator_snapshots_preserve_selection_and_own_the_executor() {
+    let fixture = Fixture::start();
+    let browser = fixture.connect();
+    let context = browser.new_context(Default::default()).unwrap();
+    let page = context.new_page().unwrap();
+    let chain = page
+        .locator("section[data-card]")
+        .filter_text("selected card", true)
+        .locator("input[name=token]");
+    let mut matches = chain.all().unwrap();
+    assert_eq!(matches.len(), 2);
+    let retained = matches.remove(1).last().first();
+    drop(matches);
+    drop(chain);
+    drop(page);
+    drop(context);
+    drop(browser);
+    assert_eq!(
+        retained.text_content().unwrap().as_deref(),
+        Some("wire element")
+    );
+    let expression = fixture
+        .state
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|request| request["method"] == "Runtime.evaluate")
+        .unwrap()["params"]["expression"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for selection in [
+        "section[data-card]",
+        "selected card",
+        "input[name=token]",
+        "actual === wanted",
+        "index === 1",
+        "slice(-1)",
+        "index === 0",
+    ] {
+        assert!(
+            expression.contains(selection),
+            "lost selector step {selection}"
+        );
+    }
+    assert_eq!(fixture.state.connections.load(Ordering::Acquire), 1);
+    drop(retained);
+    fixture.disconnected();
+    let methods = fixture.methods();
+    assert_eq!(
+        methods
+            .iter()
+            .filter(|method| *method == "Target.closeTarget")
+            .count(),
+        1
+    );
+    assert_eq!(
+        methods
+            .iter()
+            .filter(|method| *method == "Target.disposeBrowserContext")
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -559,12 +754,18 @@ fn input_cancellation_from_another_thread_releases_held_keys() {
 fn owned_fake_browser(fixture: &Fixture, root: &std::path::Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let fifo = root.join("child-exit.fifo");
-    rustix::fs::mkfifoat(
-        rustix::fs::CWD,
-        &fifo,
-        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-    )
-    .unwrap();
+    // POSIX mkfifo is available on both macOS and Linux; rustix's mkfifoat
+    // wrapper is not exposed on Darwin. Keep the actual FIFO lifecycle test.
+    let created = std::process::Command::new("mkfifo")
+        .args(["-m", "600"])
+        .arg(&fifo)
+        .output()
+        .expect("run POSIX mkfifo for the owned browser fixture");
+    assert!(
+        created.status.success(),
+        "mkfifo fixture failed: {}",
+        String::from_utf8_lossy(&created.stderr)
+    );
     // The open writer keeps cat blocked; dropping it on Browser.close produces
     // EOF. No sleeps, subprocess polling, or real browser are involved.
     let keeper = std::fs::OpenOptions::new()
@@ -746,6 +947,9 @@ fn real_browser_synchronous_storage_screenshot_and_explicit_close() {
     assert_eq!(blocking::read_storage_state(path).unwrap(), state);
     page.close().unwrap();
     let closed = browser.close_with_report().unwrap();
-    assert!(closed.exited_successfully && !closed.forced && closed.temporary_profile_removed);
+    assert!(
+        closed.exited_successfully && !closed.forced && closed.temporary_profile_removed,
+        "synchronous real-browser shutdown receipt: {closed:?}"
+    );
     assert!(!profile.exists());
 }

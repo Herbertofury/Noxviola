@@ -26,7 +26,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     future::Future,
     panic::AssertUnwindSafe,
-    path::Path,
+    path::{Path, PathBuf},
     pin::Pin,
     sync::{
         Arc, Mutex, Weak,
@@ -40,10 +40,11 @@ use tokio::sync::{broadcast, mpsc as async_mpsc};
 
 pub use crate::{
     automation::{
-        ContextOptions, Geolocation, NavigationOptions, OriginStorage, ScreenshotOptions,
-        StorageEntry, StorageState, Viewport, WaitUntil,
+        BoundingBox, ContextOptions, Geolocation, LocatorState, NavigationOptions, OriginStorage,
+        ScreenshotOptions, StorageEntry, StorageState, StorageStateOptions, Viewport, WaitUntil,
     },
     cdp::CdpOptions,
+    config::{HttpCredentials, HttpCredentialsSend},
     humanize::InputPlan,
     input::{InputCancellation, InputRunOptions, InputRunReport, InputStatus},
     runtime::{LaunchReceipt, LaunchRequest, ShutdownReceipt},
@@ -650,6 +651,11 @@ impl Context {
     pub fn id(&self) -> Option<String> {
         self.raw().id().map(str::to_owned)
     }
+    /// An owned snapshot of the actual context controls. Credentials remain
+    /// redacted in Debug; explicit serialization includes them.
+    pub fn options(&self) -> ContextOptions {
+        self.raw().options().clone()
+    }
     pub fn browser(&self) -> Browser {
         self.owner.browser.clone()
     }
@@ -705,6 +711,11 @@ impl Context {
         self.executor()
             .call(async move { context.storage_state().await })
     }
+    pub fn storage_state_with_options(&self, options: StorageStateOptions) -> Result<StorageState> {
+        let context = self.raw();
+        self.executor()
+            .call(async move { context.storage_state_with_options(options).await })
+    }
     pub fn restore_storage_state(&self, state: &StorageState) -> Result<()> {
         let context = self.raw();
         let state = state.clone();
@@ -716,6 +727,21 @@ impl Context {
         let path = path.as_ref().to_owned();
         self.executor()
             .call(async move { context.storage_state().await?.write(path).await })
+    }
+    pub fn save_storage_state_with_options(
+        &self,
+        path: impl AsRef<Path>,
+        options: StorageStateOptions,
+    ) -> Result<()> {
+        let context = self.raw();
+        let path = path.as_ref().to_owned();
+        self.executor().call(async move {
+            context
+                .storage_state_with_options(options)
+                .await?
+                .write(path)
+                .await
+        })
     }
     pub fn load_storage_state(&self, path: impl AsRef<Path>) -> Result<()> {
         let context = self.raw();
@@ -939,8 +965,8 @@ impl Page {
     }
     pub fn locator(&self, selector: impl Into<String>) -> Locator {
         Locator {
+            locator: self.raw().locator(selector),
             page: self.clone(),
-            selector: selector.into(),
         }
     }
     pub fn close(&self) -> Result<()> {
@@ -951,15 +977,138 @@ impl Page {
 
 #[derive(Debug, Clone)]
 pub struct Locator {
+    // Drop the async locator before its page owner, which retains the executor
+    // and schedules final asynchronous cleanup.
+    locator: automation::Locator,
     page: Page,
-    selector: String,
 }
 impl Locator {
     fn raw(&self) -> automation::Locator {
-        self.page.raw().locator(self.selector.clone())
+        self.locator.clone()
+    }
+    fn invoke<T, F, G>(&self, call: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(automation::Locator) -> G + Send + 'static,
+        G: Future<Output = automation::Result<T>> + Send + 'static,
+    {
+        let locator = self.raw();
+        self.page
+            .executor()
+            .call(async move { call(locator).await })
     }
     pub fn page(&self) -> Page {
         self.page.clone()
+    }
+    pub fn locator(&self, selector: impl Into<String>) -> Self {
+        Self {
+            locator: self.locator.locator(selector),
+            page: self.page.clone(),
+        }
+    }
+    pub fn nth(&self, index: usize) -> Self {
+        Self {
+            locator: self.locator.nth(index),
+            page: self.page.clone(),
+        }
+    }
+    pub fn first(&self) -> Self {
+        Self {
+            locator: self.locator.first(),
+            page: self.page.clone(),
+        }
+    }
+    pub fn last(&self) -> Self {
+        Self {
+            locator: self.locator.last(),
+            page: self.page.clone(),
+        }
+    }
+    pub fn filter_text(&self, text: impl Into<String>, exact: bool) -> Self {
+        Self {
+            locator: self.locator.filter_text(text, exact),
+            page: self.page.clone(),
+        }
+    }
+    pub fn all(&self) -> Result<Vec<Self>> {
+        let locators = self.invoke(|locator| async move { locator.all().await })?;
+        Ok(locators
+            .into_iter()
+            .map(|locator| Self {
+                locator,
+                page: self.page.clone(),
+            })
+            .collect())
+    }
+    pub fn inner_text(&self) -> Result<String> {
+        self.invoke(|locator| async move { locator.inner_text().await })
+    }
+    pub fn input_value(&self) -> Result<String> {
+        self.invoke(|locator| async move { locator.input_value().await })
+    }
+    pub fn all_text_contents(&self) -> Result<Vec<String>> {
+        self.invoke(|locator| async move { locator.all_text_contents().await })
+    }
+    pub fn is_visible(&self) -> Result<bool> {
+        self.invoke(|locator| async move { locator.is_visible().await })
+    }
+    pub fn is_hidden(&self) -> Result<bool> {
+        self.invoke(|locator| async move { locator.is_hidden().await })
+    }
+    pub fn is_enabled(&self) -> Result<bool> {
+        self.invoke(|locator| async move { locator.is_enabled().await })
+    }
+    pub fn is_disabled(&self) -> Result<bool> {
+        self.invoke(|locator| async move { locator.is_disabled().await })
+    }
+    pub fn is_editable(&self) -> Result<bool> {
+        self.invoke(|locator| async move { locator.is_editable().await })
+    }
+    pub fn is_checked(&self) -> Result<bool> {
+        self.invoke(|locator| async move { locator.is_checked().await })
+    }
+    pub fn bounding_box(&self) -> Result<Option<BoundingBox>> {
+        self.invoke(|locator| async move { locator.bounding_box().await })
+    }
+    pub fn hover(&self) -> Result<()> {
+        self.invoke(|locator| async move { locator.hover().await })
+    }
+    pub fn dblclick(&self) -> Result<()> {
+        self.invoke(|locator| async move { locator.dblclick().await })
+    }
+    pub fn focus(&self) -> Result<()> {
+        self.invoke(|locator| async move { locator.focus().await })
+    }
+    pub fn blur(&self) -> Result<()> {
+        self.invoke(|locator| async move { locator.blur().await })
+    }
+    pub fn clear(&self) -> Result<()> {
+        self.invoke(|locator| async move { locator.clear().await })
+    }
+    pub fn select_text(&self) -> Result<()> {
+        self.invoke(|locator| async move { locator.select_text().await })
+    }
+    pub fn scroll_into_view(&self) -> Result<()> {
+        self.invoke(|locator| async move { locator.scroll_into_view().await })
+    }
+    pub fn evaluate(&self, function: &str, argument: Value) -> Result<Value> {
+        let function = function.to_owned();
+        self.invoke(|locator| async move { locator.evaluate(&function, argument).await })
+    }
+    pub fn evaluate_all(&self, function: &str, argument: Value) -> Result<Value> {
+        let function = function.to_owned();
+        self.invoke(|locator| async move { locator.evaluate_all(&function, argument).await })
+    }
+    pub fn dispatch_event(&self, event: &str, init: Value) -> Result<()> {
+        let event = event.to_owned();
+        self.invoke(|locator| async move { locator.dispatch_event(&event, init).await })
+    }
+    pub fn set_input_files(&self, files: &[PathBuf]) -> Result<()> {
+        let files = files.to_owned();
+        self.invoke(|locator| async move { locator.set_input_files(&files).await })
+    }
+    pub fn wait_for(&self, state: LocatorState, timeout: Duration) -> Result<()> {
+        self.invoke(move |locator| async move { locator.wait_for(state, timeout).await })
     }
     pub fn count(&self) -> Result<u64> {
         let locator = self.raw();

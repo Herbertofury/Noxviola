@@ -76,9 +76,12 @@ impl fmt::Display for FingerprintSeed {
     }
 }
 
-/// Proxy credentials are held separately from the endpoint, never in launch
-/// arguments or Debug output. Serialization is intentional configuration export
-/// and does contain the credentials: protect exported configuration as a secret.
+/// Proxy credentials are held separately from the endpoint and excluded from
+/// redacted prepared plans and Debug output. The Rust gateway keeps them off
+/// browser command lines; an explicitly selected Cloak engine can receive its
+/// native normalized proxy argument to retain the engine's full proxy transport.
+/// Serialization is intentional configuration export and includes credentials:
+/// protect exported configuration as a secret.
 #[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct ProxyConfig {
     pub server: String,
@@ -299,28 +302,127 @@ pub struct Geolocation {
     pub accuracy: f64,
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HttpCredentialsSend {
+    #[default]
+    Unauthorized,
+    Always,
+}
+
+/// HTTP origin credentials, separate from proxy authentication. Debug is
+/// redacted; serialized configuration includes the supplied credentials.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HttpCredentials {
+    pub username: String,
+    pub password: String,
+    #[serde(default)]
+    pub origin: Option<String>,
+    #[serde(default)]
+    pub send: HttpCredentialsSend,
+}
+
+impl fmt::Debug for HttpCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpCredentials")
+            .field("username", &"[REDACTED]")
+            .field("password", &"[REDACTED]")
+            .field("has_origin", &self.origin.is_some())
+            .field("send", &self.send)
+            .finish()
+    }
+}
+
+impl HttpCredentials {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.username.chars().any(char::is_control)
+            || (self.send == HttpCredentialsSend::Always && self.username.contains(':'))
+            || self.password.chars().any(char::is_control)
+        {
+            return Err(ConfigError::Option(
+                "HTTP credentials cannot contain control characters; preemptive Basic usernames cannot contain a colon",
+            ));
+        }
+        if let Some(origin) = &self.origin {
+            let url = Url::parse(origin)
+                .map_err(|_| ConfigError::Option("HTTP credential origin is invalid"))?;
+            if !matches!(url.scheme(), "http" | "https")
+                || url.host().is_none()
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.path() != "/"
+                || url.query().is_some()
+                || url.fragment().is_some()
+            {
+                return Err(ConfigError::Option(
+                    "HTTP credential origin must be an HTTP(S) origin without credentials, path, query or fragment",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Compares normalized URL origins, including the effective port. Invalid
+    /// targets never match; credentials are never sent to a non-HTTP protocol.
+    pub fn matches_origin(&self, target: &str) -> bool {
+        let Ok(target) = Url::parse(target) else {
+            return false;
+        };
+        if !matches!(target.scheme(), "http" | "https") || target.host().is_none() {
+            return false;
+        }
+        self.origin.as_ref().is_none_or(|origin| {
+            Url::parse(origin).is_ok_and(|origin| origin.origin() == target.origin())
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ContextOptions {
+    #[serde(alias = "userAgent")]
     pub user_agent: Option<String>,
     /// None preserves the native viewport instead of imposing an emulated size.
     pub viewport: Option<Viewport>,
+    #[serde(alias = "noViewport")]
     pub no_viewport: bool,
+    pub screen: Option<Viewport>,
+    #[serde(alias = "colorScheme")]
     pub color_scheme: Option<String>,
+    pub contrast: Option<String>,
     pub permissions: Vec<String>,
+    #[serde(alias = "extraHTTPHeaders")]
     pub extra_http_headers: BTreeMap<String, String>,
     /// Either a Playwright storage-state object or a path string.
+    #[serde(alias = "storageState")]
     pub storage_state: Option<serde_json::Value>,
+    #[serde(alias = "httpCredentials")]
+    pub http_credentials: Option<HttpCredentials>,
     pub geolocation: Option<Geolocation>,
     pub offline: bool,
+    #[serde(alias = "javaScriptEnabled")]
     pub java_script_enabled: Option<bool>,
+    #[serde(alias = "ignoreHTTPSErrors")]
     pub ignore_https_errors: bool,
+    #[serde(alias = "acceptDownloads")]
     pub accept_downloads: Option<bool>,
+    #[serde(alias = "deviceScaleFactor")]
     pub device_scale_factor: Option<f64>,
+    #[serde(alias = "isMobile")]
     pub is_mobile: bool,
+    #[serde(alias = "hasTouch")]
     pub has_touch: bool,
+    #[serde(alias = "reducedMotion")]
     pub reduced_motion: Option<String>,
+    #[serde(alias = "forcedColors")]
     pub forced_colors: Option<String>,
+    #[serde(alias = "bypassCSP")]
+    pub bypass_csp: bool,
+    /// "allow" (the engine default) or "block".
+    #[serde(alias = "serviceWorkers")]
+    pub service_workers: Option<String>,
+    #[serde(alias = "baseURL")]
     pub base_url: Option<String>,
     /// Retain unknown requested options so adapters can reject unsupported ones
     /// explicitly instead of silently discarding configuration on load/save.
@@ -330,13 +432,39 @@ pub struct ContextOptions {
 
 impl ContextOptions {
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if self
-            .viewport
-            .as_ref()
-            .is_some_and(|v| v.width == 0 || v.height == 0)
+        if [self.viewport.as_ref(), self.screen.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|v| v.width == 0 || v.height == 0)
         {
             return Err(ConfigError::Option(
-                "viewport width and height must be nonzero",
+                "viewport and screen width and height must be nonzero",
+            ));
+        }
+        if self.screen.is_some() && (self.viewport.is_none() || self.no_viewport) {
+            return Err(ConfigError::Option(
+                "screen emulation requires an explicit viewport",
+            ));
+        }
+        if let Some(credentials) = &self.http_credentials {
+            credentials.validate()?;
+        }
+        if self
+            .contrast
+            .as_deref()
+            .is_some_and(|value| !matches!(value, "no-preference" | "more"))
+        {
+            return Err(ConfigError::Option(
+                "contrast must be no-preference or more",
+            ));
+        }
+        if self
+            .service_workers
+            .as_deref()
+            .is_some_and(|value| !matches!(value, "allow" | "block"))
+        {
+            return Err(ConfigError::Option(
+                "service_workers must be allow or block",
             ));
         }
         if self
@@ -418,6 +546,334 @@ pub struct GeoLocation {
     pub exit_ip: Option<IpAddr>,
 }
 
+/// Settings consumed by a caller-supplied browser engine. Serialization is an
+/// intentional configuration export and includes secrets; Debug never does.
+/// These settings do not download an engine or a licensed CDM implicitly.
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct EngineOptions {
+    #[serde(alias = "licenseKey")]
+    pub license_key: Option<String>,
+    #[serde(alias = "licenseKeyFile")]
+    pub license_key_file: Option<PathBuf>,
+    #[serde(alias = "cacheDir")]
+    pub cache_dir: Option<PathBuf>,
+    /// None inherits the environment. Some replaces it; None-valued entries
+    /// are deliberately omitted. Engine-required variables are added later.
+    pub env: Option<BTreeMap<String, Option<String>>>,
+    pub widevine: Option<bool>,
+    #[serde(alias = "widevineCdm")]
+    pub widevine_cdm: Option<PathBuf>,
+}
+
+impl fmt::Debug for EngineOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EngineOptions")
+            .field(
+                "license_key",
+                &self.license_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("has_license_key_file", &self.license_key_file.is_some())
+            .field("has_cache_dir", &self.cache_dir.is_some())
+            .field(
+                "env",
+                &self
+                    .env
+                    .as_ref()
+                    .map(|env| format!("{} redacted entries", env.len())),
+            )
+            .field("widevine", &self.widevine)
+            .field("has_widevine_cdm", &self.widevine_cdm.is_some())
+            .finish()
+    }
+}
+
+impl EngineOptions {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self
+            .license_key
+            .as_deref()
+            .is_some_and(|key| key.is_empty() || key.chars().any(char::is_control))
+        {
+            return Err(ConfigError::Option(
+                "license key must be nonempty and contain no control characters",
+            ));
+        }
+        if self.env.as_ref().is_some_and(|env| {
+            env.iter().any(|(key, value)| {
+                key.is_empty()
+                    || key.contains(['=', '\0'])
+                    || value.as_ref().is_some_and(|value| value.contains('\0'))
+            })
+        }) {
+            return Err(ConfigError::Option(
+                "environment names must be nonempty and contain no equals sign or NUL; values cannot contain NUL",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Public switches documented by the pinned CloakBrowser wrapper. A catalog
+/// entry describes the requested contract, not a verified engine capability.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+pub struct FingerprintFlag {
+    pub name: &'static str,
+    pub value: &'static str,
+}
+
+pub const FINGERPRINT_FLAGS: &[FingerprintFlag] = &[
+    FingerprintFlag {
+        name: "--fingerprint",
+        value: "nonzero u32 | off | false | 0 | disable | disabled",
+    },
+    FingerprintFlag {
+        name: "--fingerprint-platform",
+        value: "windows | macos",
+    },
+    FingerprintFlag {
+        name: "--fingerprint-gpu-vendor",
+        value: "NVIDIA | Intel",
+    },
+    FingerprintFlag {
+        name: "--fingerprint-hardware-concurrency",
+        value: "positive integer",
+    },
+    FingerprintFlag {
+        name: "--fingerprint-device-memory",
+        value: "positive gigabytes",
+    },
+    FingerprintFlag {
+        name: "--fingerprint-screen-width",
+        value: "positive pixels",
+    },
+    FingerprintFlag {
+        name: "--fingerprint-screen-height",
+        value: "positive pixels",
+    },
+    FingerprintFlag {
+        name: "--fingerprint-platform-version",
+        value: "Client Hints platform version",
+    },
+    FingerprintFlag {
+        name: "--fingerprint-timezone",
+        value: "IANA timezone",
+    },
+    FingerprintFlag {
+        name: "--fingerprint-locale",
+        value: "BCP 47 locale or comma-separated locales",
+    },
+    FingerprintFlag {
+        name: "--fingerprint-storage-quota",
+        value: "storage headroom in megabytes",
+    },
+    FingerprintFlag {
+        name: "--fingerprint-taskbar-height",
+        value: "nonnegative pixels",
+    },
+    FingerprintFlag {
+        name: "--fingerprint-webrtc-ip",
+        value: "IP address | auto",
+    },
+    FingerprintFlag {
+        name: "--fingerprint-noise",
+        value: "true | false",
+    },
+    FingerprintFlag {
+        name: "--fingerprint-allow-3p-cookies",
+        value: "switch",
+    },
+    FingerprintFlag {
+        name: "--fingerprint-sapi-voices",
+        value: "true | false",
+    },
+    FingerprintFlag {
+        name: "--fingerprint-max-touch-points",
+        value: "nonnegative integer",
+    },
+    FingerprintFlag {
+        name: "--fingerprint-search-engine",
+        value: "google | bing | duckduckgo | none | search URL",
+    },
+    FingerprintFlag {
+        name: "--fingerprint-transparent-proxy",
+        value: "switch",
+    },
+    FingerprintFlag {
+        name: "--fingerprint-transparent-proxy-dns",
+        value: "DNS-over-HTTPS URL | local",
+    },
+    FingerprintFlag {
+        name: "--fingerprint-portable-cookies",
+        value: "switch",
+    },
+];
+
+/// Typed equivalents of the public fingerprint switches. Fields left unset
+/// leave the engine's seed-derived choices intact. Raw args override these
+/// values; dedicated launch timezone/locale fields override raw args.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct FingerprintOptions {
+    pub enabled: Option<bool>,
+    pub platform: Option<String>,
+    #[serde(alias = "gpuVendor")]
+    pub gpu_vendor: Option<String>,
+    #[serde(alias = "hardwareConcurrency")]
+    pub hardware_concurrency: Option<u32>,
+    #[serde(alias = "deviceMemory")]
+    pub device_memory: Option<f64>,
+    #[serde(alias = "screenWidth")]
+    pub screen_width: Option<u32>,
+    #[serde(alias = "screenHeight")]
+    pub screen_height: Option<u32>,
+    #[serde(alias = "platformVersion")]
+    pub platform_version: Option<String>,
+    #[serde(alias = "storageQuotaMb")]
+    pub storage_quota_mb: Option<u64>,
+    #[serde(alias = "taskbarHeight")]
+    pub taskbar_height: Option<u32>,
+    #[serde(alias = "webrtcIp")]
+    pub webrtc_ip: Option<String>,
+    pub noise: Option<bool>,
+    #[serde(alias = "allowThirdPartyCookies")]
+    pub allow_third_party_cookies: bool,
+    #[serde(alias = "sapiVoices")]
+    pub sapi_voices: Option<bool>,
+    #[serde(alias = "maxTouchPoints")]
+    pub max_touch_points: Option<u32>,
+    #[serde(alias = "searchEngine")]
+    pub search_engine: Option<String>,
+    #[serde(alias = "transparentProxy")]
+    pub transparent_proxy: bool,
+    #[serde(alias = "transparentProxyDns")]
+    pub transparent_proxy_dns: Option<String>,
+    #[serde(alias = "portableCookies")]
+    pub portable_cookies: bool,
+}
+
+impl FingerprintOptions {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if [
+            self.hardware_concurrency,
+            self.screen_width,
+            self.screen_height,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|value| value == 0)
+            || self.storage_quota_mb == Some(0)
+            || self
+                .device_memory
+                .is_some_and(|value| !value.is_finite() || value <= 0.0)
+        {
+            return Err(ConfigError::Option(
+                "fingerprint dimensions, hardware concurrency, memory and storage quota must be positive",
+            ));
+        }
+        for value in [&self.platform, &self.gpu_vendor, &self.platform_version]
+            .into_iter()
+            .flatten()
+        {
+            if value.is_empty() || value.chars().any(char::is_control) {
+                return Err(ConfigError::Option(
+                    "fingerprint text values must be nonempty and contain no control characters",
+                ));
+            }
+        }
+        if let Some(ip) = &self.webrtc_ip
+            && ip != "auto"
+            && ip.parse::<IpAddr>().is_err()
+        {
+            return Err(ConfigError::Option(
+                "WebRTC IP must be an IP address or auto",
+            ));
+        }
+        if let Some(engine) = &self.search_engine
+            && !matches!(engine.as_str(), "google" | "bing" | "duckduckgo" | "none")
+        {
+            validate_public_url(
+                engine,
+                "search engine must be google, bing, duckduckgo, none or an HTTP(S) search URL",
+            )?;
+        }
+        if let Some(dns) = &self.transparent_proxy_dns
+            && dns != "local"
+        {
+            let url = validate_public_url(
+                dns,
+                "transparent proxy DNS must be local or a DNS-over-HTTPS URL",
+            )?;
+            if url.scheme() != "https" {
+                return Err(ConfigError::Option(
+                    "transparent proxy DNS URL must use HTTPS",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Render only explicitly requested engine flags, without generating a
+    /// seed or asserting that the selected engine implements them.
+    pub fn args(&self) -> Result<Vec<String>, ConfigError> {
+        self.validate()?;
+        let mut args = Vec::new();
+        if self.enabled == Some(false) {
+            args.push("--fingerprint=off".into());
+        }
+        macro_rules! value {
+            ($field:ident, $flag:literal) => {
+                if let Some(value) = &self.$field {
+                    args.push(format!(concat!($flag, "={}"), value));
+                }
+            };
+        }
+        value!(platform, "--fingerprint-platform");
+        value!(gpu_vendor, "--fingerprint-gpu-vendor");
+        value!(hardware_concurrency, "--fingerprint-hardware-concurrency");
+        value!(device_memory, "--fingerprint-device-memory");
+        value!(screen_width, "--fingerprint-screen-width");
+        value!(screen_height, "--fingerprint-screen-height");
+        value!(platform_version, "--fingerprint-platform-version");
+        value!(storage_quota_mb, "--fingerprint-storage-quota");
+        value!(taskbar_height, "--fingerprint-taskbar-height");
+        value!(webrtc_ip, "--fingerprint-webrtc-ip");
+        value!(noise, "--fingerprint-noise");
+        value!(sapi_voices, "--fingerprint-sapi-voices");
+        value!(max_touch_points, "--fingerprint-max-touch-points");
+        value!(search_engine, "--fingerprint-search-engine");
+        value!(transparent_proxy_dns, "--fingerprint-transparent-proxy-dns");
+        for (enabled, flag) in [
+            (
+                self.allow_third_party_cookies,
+                "--fingerprint-allow-3p-cookies",
+            ),
+            (self.transparent_proxy, "--fingerprint-transparent-proxy"),
+            (self.portable_cookies, "--fingerprint-portable-cookies"),
+        ] {
+            if enabled {
+                args.push(flag.into());
+            }
+        }
+        Ok(args)
+    }
+}
+
+fn validate_public_url(value: &str, message: &'static str) -> Result<Url, ConfigError> {
+    if value.chars().any(char::is_control) {
+        return Err(ConfigError::Option(message));
+    }
+    let url = Url::parse(value).map_err(|_| ConfigError::Option(message))?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(ConfigError::Option(message));
+    }
+    Ok(url)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LaunchOptions {
@@ -425,19 +881,27 @@ pub struct LaunchOptions {
     pub proxy: Option<ProxyConfig>,
     #[serde(alias = "extra_args")]
     pub args: Vec<String>,
+    #[serde(alias = "stealthArgs")]
     pub stealth_args: bool,
+    #[serde(alias = "fingerprintSeed")]
     pub fingerprint_seed: Option<FingerprintSeed>,
+    pub fingerprint: FingerprintOptions,
     pub timezone: Option<String>,
     /// The upstream Python API accepts both names; `timezone` wins if both exist.
+    #[serde(alias = "timezoneId")]
     pub timezone_id: Option<String>,
     pub locale: Option<String>,
     pub geoip: bool,
+    #[serde(alias = "extensionPaths")]
     pub extension_paths: Vec<PathBuf>,
+    #[serde(alias = "startMaximized")]
     pub start_maximized: bool,
     /// Sandboxing stays enabled by default. A platform-specific adapter must
     /// explicitly opt out when its execution environment requires it.
     pub sandbox: bool,
     pub context: ContextOptions,
+    #[serde(alias = "engineOptions")]
+    pub engine_options: EngineOptions,
 }
 
 impl Default for LaunchOptions {
@@ -448,6 +912,7 @@ impl Default for LaunchOptions {
             args: Vec::new(),
             stealth_args: true,
             fingerprint_seed: None,
+            fingerprint: FingerprintOptions::default(),
             timezone: None,
             timezone_id: None,
             locale: None,
@@ -456,6 +921,7 @@ impl Default for LaunchOptions {
             start_maximized: true,
             sandbox: true,
             context: ContextOptions::default(),
+            engine_options: EngineOptions::default(),
         }
     }
 }
@@ -479,7 +945,8 @@ impl LaunchOptions {
     /// Determine whether persistent identity storage is needed, before acquiring
     /// or reading a seed file. Explicit/off raw switches leave stored seeds alone.
     pub fn needs_persistent_seed(&self) -> bool {
-        self.stealth_args
+        (self.stealth_args || self.fingerprint.enabled == Some(true))
+            && self.fingerprint.enabled != Some(false)
             && self.fingerprint_seed.is_none()
             && !self.args.iter().any(|arg| flag_key(arg) == "--fingerprint")
     }
@@ -492,6 +959,8 @@ impl LaunchOptions {
         geo: Option<&GeoLocation>,
     ) -> Result<PreparedLaunch, ConfigError> {
         self.context.validate()?;
+        self.engine_options.validate()?;
+        let fingerprint_args = self.fingerprint.args()?;
         let proxy = self
             .proxy
             .as_ref()
@@ -511,7 +980,12 @@ impl LaunchOptions {
                     value.parse().map_err(|_| ConfigError::Seed)?,
                 )?)
             }
-        } else if self.stealth_args || self.fingerprint_seed.is_some() {
+        } else if self.fingerprint.enabled == Some(false) {
+            None
+        } else if self.stealth_args
+            || self.fingerprint_seed.is_some()
+            || self.fingerprint.enabled == Some(true)
+        {
             Some(match self.fingerprint_seed.or(persisted_seed) {
                 Some(seed) => seed,
                 None => FingerprintSeed::random()?,
@@ -539,11 +1013,14 @@ impl LaunchOptions {
                     ),
                 );
             }
-        } else if let Some(seed) = self.fingerprint_seed {
+        } else if let Some(seed) = fingerprint_seed {
             put_flag(&mut flags, format!("--fingerprint={seed}"));
         }
         if !self.headless || cfg!(target_os = "windows") {
             put_flag(&mut flags, "--ignore-gpu-blocklist".to_owned());
+        }
+        for arg in fingerprint_args {
+            put_flag(&mut flags, arg);
         }
         for arg in &self.args {
             validate_argument(arg)?;
@@ -622,6 +1099,8 @@ impl LaunchOptions {
             put_flag(&mut flags, format!("--disable-extensions-except={joined}"));
         }
         if self.start_maximized
+            && self.context.viewport.is_none()
+            && !self.context.no_viewport
             && !flags.iter().any(|(key, _)| {
                 ["--start-maximized", "--window-size", "--window-position"].contains(&key.as_str())
             })

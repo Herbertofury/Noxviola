@@ -338,11 +338,298 @@ fn unknown_context_options_survive_roundtrip_for_explicit_backend_rejection() {
         r#"{"context":{"service_workers":"block","record_har_path":"capture.har"}}"#,
     )
     .unwrap();
-    assert_eq!(options.context.extra["service_workers"], "block");
+    assert_eq!(options.context.service_workers.as_deref(), Some("block"));
+    assert!(!options.context.extra.contains_key("service_workers"));
     assert_eq!(
         serde_json::to_value(&options).unwrap()["context"]["record_har_path"],
         "capture.har"
     );
+}
+
+#[test]
+fn typed_fingerprint_surface_renders_every_documented_switch_and_raw_args_win() {
+    use noxviola_cloak::config::{FINGERPRINT_FLAGS, FingerprintOptions};
+    let fingerprint = FingerprintOptions {
+        enabled: Some(true),
+        platform: Some("macos".into()),
+        gpu_vendor: Some("Intel".into()),
+        hardware_concurrency: Some(12),
+        device_memory: Some(8.0),
+        screen_width: Some(2560),
+        screen_height: Some(1440),
+        platform_version: Some("14.0.0".into()),
+        storage_quota_mb: Some(10_240),
+        taskbar_height: Some(0),
+        webrtc_ip: Some("1.1.1.1".into()),
+        noise: Some(false),
+        allow_third_party_cookies: true,
+        sapi_voices: Some(false),
+        max_touch_points: Some(0),
+        search_engine: Some("duckduckgo".into()),
+        transparent_proxy: true,
+        transparent_proxy_dns: Some("local".into()),
+        portable_cookies: true,
+    };
+    let options = LaunchOptions {
+        fingerprint: fingerprint.clone(),
+        args: vec!["--fingerprint-gpu-vendor=NVIDIA".into()],
+        timezone: Some("Europe/Berlin".into()),
+        locale: Some("de-DE,en-US".into()),
+        proxy: Some(ProxyConfig::parse("http://localhost:1080").unwrap()),
+        ..unmodified_options()
+    };
+    let prepared = options.prepare(None, None).unwrap();
+    for flag in FINGERPRINT_FLAGS {
+        assert!(
+            prepared
+                .args
+                .iter()
+                .any(|arg| arg.split('=').next() == Some(flag.name)),
+            "{} is absent",
+            flag.name
+        );
+        assert!(
+            prepared
+                .engine_requirements
+                .iter()
+                .any(|requirement| requirement == flag.name.trim_start_matches("--"))
+        );
+    }
+    assert!(
+        prepared
+            .args
+            .contains(&"--fingerprint-gpu-vendor=NVIDIA".into())
+    );
+    assert!(
+        !prepared
+            .args
+            .contains(&"--fingerprint-gpu-vendor=Intel".into())
+    );
+    assert!(prepared.args.contains(&"--fingerprint-noise=false".into()));
+    assert!(
+        prepared
+            .args
+            .contains(&"--fingerprint-taskbar-height=0".into())
+    );
+    assert_eq!(
+        serde_json::from_value::<FingerprintOptions>(serde_json::to_value(&fingerprint).unwrap())
+            .unwrap(),
+        fingerprint
+    );
+}
+
+#[test]
+fn typed_fingerprint_switch_preserves_seed_precedence_and_ephemeral_behavior() {
+    use noxviola_cloak::config::FingerprintOptions;
+    let mut options = LaunchOptions {
+        fingerprint: FingerprintOptions {
+            enabled: Some(false),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert!(!options.needs_persistent_seed());
+    let prepared = options.prepare(Some(seed(12345)), None).unwrap();
+    assert_eq!(prepared.fingerprint_seed, None);
+    assert!(prepared.args.contains(&"--fingerprint=off".into()));
+    assert!(
+        !prepared
+            .args
+            .iter()
+            .any(|arg| arg.starts_with("--fingerprint-platform="))
+    );
+    options.args.push("--fingerprint=32123".into());
+    assert_eq!(
+        options.prepare(None, None).unwrap().fingerprint_seed,
+        Some(seed(32123))
+    );
+    options.args.clear();
+    options.stealth_args = false;
+    options.fingerprint.enabled = Some(true);
+    assert!(options.needs_persistent_seed());
+    assert!(
+        options
+            .prepare(Some(seed(54321)), None)
+            .unwrap()
+            .args
+            .contains(&"--fingerprint=54321".into())
+    );
+    let first = options
+        .prepare(None, None)
+        .unwrap()
+        .fingerprint_seed
+        .unwrap();
+    assert!((10_000..=99_999).contains(&first.value()));
+}
+
+#[test]
+fn typed_fingerprint_values_validate_without_discarding_zero_touch_or_taskbar() {
+    use noxviola_cloak::config::FingerprintOptions;
+    for value in [
+        serde_json::json!({"screen_width":0}),
+        serde_json::json!({"hardware_concurrency":0}),
+        serde_json::json!({"device_memory":-1}),
+        serde_json::json!({"webrtc_ip":"not-an-ip"}),
+        serde_json::json!({"transparent_proxy_dns":"http://dns.example/query"}),
+        serde_json::json!({"search_engine":"https://private:secret@search.example/"}),
+    ] {
+        let options: FingerprintOptions = serde_json::from_value(value).unwrap();
+        let error = options.args().unwrap_err().to_string();
+        assert!(!error.contains("secret"));
+    }
+    let options: FingerprintOptions = serde_json::from_value(serde_json::json!({
+        "taskbarHeight":0,"maxTouchPoints":0,"noise":false,
+        "searchEngine":"https://search.example/?q={searchTerms}",
+        "transparentProxyDns":"https://dns.example/dns-query"
+    }))
+    .unwrap();
+    assert!(options.args().is_ok());
+}
+
+#[test]
+fn explicit_context_geometry_suppresses_only_automatic_maximization() {
+    let mut options = unmodified_options();
+    assert!(
+        options
+            .prepare(None, None)
+            .unwrap()
+            .args
+            .contains(&"--start-maximized".into())
+    );
+    options.context.viewport = Some(Viewport {
+        width: 1024,
+        height: 768,
+    });
+    assert!(
+        !options
+            .prepare(None, None)
+            .unwrap()
+            .args
+            .contains(&"--start-maximized".into())
+    );
+    options.args.push("--start-maximized".into());
+    assert!(
+        options
+            .prepare(None, None)
+            .unwrap()
+            .args
+            .contains(&"--start-maximized".into())
+    );
+    options.args.clear();
+    options.context.viewport = None;
+    options.context.no_viewport = true;
+    assert!(
+        !options
+            .prepare(None, None)
+            .unwrap()
+            .args
+            .contains(&"--start-maximized".into())
+    );
+}
+
+#[test]
+fn context_aliases_and_http_credentials_retain_actual_settings_and_redact_debug() {
+    use noxviola_cloak::config::{HttpCredentials, HttpCredentialsSend};
+    let context: ContextOptions = serde_json::from_value(serde_json::json!({
+        "userAgent":"test browser", "viewport":{"width":800,"height":600},
+        "screen":{"width":1920,"height":1080}, "colorScheme":"dark", "contrast":"more",
+        "httpCredentials":{"username":"private-user","password":"private-password","origin":"https://example.org:443","send":"always"},
+        "bypassCSP":true, "serviceWorkers":"block", "javaScriptEnabled":false,
+        "ignoreHTTPSErrors":true, "acceptDownloads":false, "deviceScaleFactor":2.0,
+        "isMobile":true, "hasTouch":true, "reducedMotion":"reduce", "forcedColors":"active",
+        "extraHTTPHeaders":{"X-Test":"fixture"}, "baseURL":"https://example.org/"
+    })).unwrap();
+    context.validate().unwrap();
+    assert!(context.extra.is_empty());
+    assert!(context.bypass_csp);
+    assert_eq!(context.service_workers.as_deref(), Some("block"));
+    assert_eq!(
+        context.http_credentials.as_ref().unwrap().send,
+        HttpCredentialsSend::Always
+    );
+    assert!(!format!("{context:?}").contains("private-"));
+    let credentials = context.http_credentials.unwrap();
+    assert!(credentials.matches_origin("https://example.org/private/page?q=1"));
+    assert!(!credentials.matches_origin("https://example.org:8443/private"));
+    assert!(!credentials.matches_origin("https://example.org.evil.test/"));
+    assert!(!credentials.matches_origin("http://example.org/"));
+    assert!(!credentials.matches_origin("data:text/plain,hello"));
+    for origin in [
+        "https://user:password@example.org",
+        "https://example.org/path",
+        "https://example.org/?x=1",
+        "file:///tmp/auth",
+    ] {
+        let invalid = HttpCredentials {
+            origin: Some(origin.into()),
+            ..credentials.clone()
+        };
+        assert!(invalid.validate().is_err());
+    }
+}
+
+#[test]
+fn context_new_controls_reject_invalid_requests_instead_of_dropping_them() {
+    for value in [
+        serde_json::json!({"service_workers":"unknown"}),
+        serde_json::json!({"contrast":"invalid"}),
+        serde_json::json!({"screen":{"width":1920,"height":1080}}),
+        serde_json::json!({"viewport":{"width":800,"height":600},"screen":{"width":0,"height":1080}}),
+        serde_json::json!({"http_credentials":{"username":"a:b","password":"secret","send":"always"}}),
+    ] {
+        let options: ContextOptions = serde_json::from_value(value).unwrap();
+        assert!(options.validate().is_err());
+    }
+    let digest: ContextOptions = serde_json::from_value(serde_json::json!({
+        "http_credentials":{"username":"domain:account","password":"secret","send":"unauthorized"}
+    }))
+    .unwrap();
+    digest.validate().unwrap();
+}
+
+#[test]
+fn engine_settings_export_intentionally_but_debug_and_validation_never_echo_secrets() {
+    use noxviola_cloak::config::EngineOptions;
+    let engine: EngineOptions = serde_json::from_value(serde_json::json!({
+        "licenseKey":"private-license-token", "licenseKeyFile":"private-file-path",
+        "env":{"PRIVATE_TOKEN":"private-env-value","REMOVED":null},
+        "widevine":true, "widevineCdm":"private-cdm-path", "cacheDir":"private-cache-path"
+    }))
+    .unwrap();
+    engine.validate().unwrap();
+    assert!(!format!("{engine:?}").contains("private-"));
+    assert!(
+        serde_json::to_string(&engine)
+            .unwrap()
+            .contains("private-license-token")
+    );
+    let options = LaunchOptions {
+        engine_options: engine,
+        ..unmodified_options()
+    };
+    assert!(
+        options
+            .prepare(None, None)
+            .unwrap()
+            .args
+            .iter()
+            .all(|arg| !arg.contains("private-"))
+    );
+    for value in [
+        serde_json::json!({"license_key":"private-secret\n"}),
+        serde_json::json!({"env":{"BAD=NAME":"private-secret"}}),
+        serde_json::json!({"env":{"":"private-secret"}}),
+        serde_json::json!({"env":{"TOKEN":"private-secret\u{0000}"}}),
+    ] {
+        let engine: EngineOptions = serde_json::from_value(value).unwrap();
+        assert!(
+            !engine
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("private-secret")
+        );
+    }
 }
 
 #[test]

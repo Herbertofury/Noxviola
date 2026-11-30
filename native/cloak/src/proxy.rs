@@ -1,6 +1,8 @@
-//! Per-browser loopback proxy transport. Upstream credentials never appear in a
-//! browser command line. Destination DNS is resolved by the upstream proxy and
-//! every connection fails closed when that proxy is unavailable.
+//! Per-browser loopback proxy transport. With this Rust gateway, upstream
+//! credentials do not appear in the browser command line. The selected Cloak
+//! engine can instead use its own normalized native proxy argument. Destination
+//! DNS is resolved by this gateway's upstream proxy, and its connections fail
+//! closed when that proxy is unavailable.
 
 use crate::config::{ConfigError, ProxyConfig};
 use base64::{Engine, engine::general_purpose::STANDARD};

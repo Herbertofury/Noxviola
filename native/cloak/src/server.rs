@@ -3,8 +3,8 @@
 //! Each profile key owns a separate process. Concurrent requests for the same
 //! key share its first launch configuration; unrelated keys launch in parallel.
 //! No periodic sweep runs: optional idle expiry is a cancelled/rearmed deadline.
-//! Raw CDP clients own their target setup. The server rejects context defaults
-//! that would otherwise require Page::initialize on externally created targets.
+//! Private CDP sessions apply defaults before remote targets resume; clients
+//! retain ownership of their targets and contexts.
 
 use crate::{
     config::{FingerprintSeed, ProxyConfig},
@@ -24,9 +24,11 @@ use futures_util::{SinkExt, StreamExt, stream::FuturesUnordered};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
+    future::Future,
     future::IntoFuture,
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    pin::Pin,
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -67,6 +69,10 @@ pub struct ServeOptions {
     /// headers are never trusted implicitly.
     pub public_base_url: Option<String>,
     pub max_message_bytes: usize,
+    /// Per-client request ledger while the defaults bridge is active. Plain
+    /// relay has no ledger and uses transport backpressure. Internal resume
+    /// commands remain independent of this client request capacity.
+    pub max_in_flight_commands: usize,
 }
 
 impl std::fmt::Debug for ServeOptions {
@@ -92,6 +98,7 @@ impl ServeOptions {
             keep_profiles: false,
             public_base_url: None,
             max_message_bytes: 64 * 1024 * 1024,
+            max_in_flight_commands: 256,
         }
     }
 
@@ -113,6 +120,7 @@ impl ServeOptions {
         }
         if self.max_sessions == 0
             || self.max_message_bytes == 0
+            || self.max_in_flight_commands == 0
             || self.idle_timeout.is_some_and(|duration| duration.is_zero())
         {
             return Err(ServerError::Configuration(
@@ -150,48 +158,20 @@ fn validate_target_defaults(request: &LaunchRequest) -> Result<(), String> {
         .context
         .validate()
         .map_err(|error| format!("invalid server context options: {error}"))?;
-    let requested = serde_json::to_value(&request.options.context)
-        .map_err(|_| "cannot validate server context options".to_owned())?;
-    let defaults = serde_json::to_value(crate::config::ContextOptions::default())
-        .map_err(|_| "cannot validate server context defaults".to_owned())?;
-    let mut unsupported = Vec::new();
-    for (name, value) in requested
-        .as_object()
-        .expect("context options serialize to an object")
-    {
-        // No emulated viewport is already the native process default.
-        if name != "no_viewport" && defaults.get(name) != Some(value) {
-            unsupported.push(format!("context.{name}"));
-        }
-    }
-    if request.engine == EngineKind::Chromium {
-        if request.options.timezone.is_some() {
-            unsupported.push("timezone".into());
-        }
-        if request.options.timezone_id.is_some() {
-            unsupported.push("timezone_id".into());
-        }
-        if request.options.locale.is_some() {
-            unsupported.push("locale".into());
-        }
-        if request.options.geoip {
-            unsupported.push("geoip".into());
-        }
-        for argument in &request.options.args {
-            let flag = argument.split('=').next().unwrap_or(argument);
-            if matches!(
-                flag,
-                "--fingerprint-timezone" | "--fingerprint-locale" | "--lang"
-            ) {
-                unsupported.push(flag.to_owned());
-            }
-        }
+    let mut unsupported: Vec<String> = request
+        .options
+        .context
+        .extra
+        .keys()
+        .map(|name| format!("context.{name}"))
+        .collect();
+    if request.options.context.base_url.is_some() {
+        unsupported.push("context.base_url".into());
     }
     if !unsupported.is_empty() {
         unsupported.sort();
-        unsupported.dedup();
         return Err(format!(
-            "server cannot apply these defaults to raw CDP targets: {}; configure them through the Rust Browser/Context API or the connecting client. Chromium timezone/locale defaults need a target-attachment bridge; Cloak process flags remain engine-side",
+            "server cannot apply client-side or unknown context options: {}; configure them on the connecting client",
             unsupported.join(", ")
         ));
     }
@@ -441,6 +421,7 @@ struct Entry {
 }
 
 struct Session {
+    _defaults: Option<Arc<crate::automation::RemoteTargetDefaults>>,
     managed: AsyncMutex<Option<ManagedBrowser>>,
     transport: crate::cdp::CdpClient,
     endpoint: String,
@@ -594,9 +575,51 @@ impl Pool {
         // cancellation cooperatively and await its cleanup receipt; dropping a
         // launch future cannot prove that its process or profile is gone.
         request.cancellation = Some(self.shutdown.subscribe());
+        let accept_downloads = request.options.context.accept_downloads;
+        let defaults_timeout = request.startup_timeout;
         tokio::spawn(async move {
             match runtime::launch(request).await {
                 Ok(managed) => {
+                    pool.launched.fetch_add(1, Ordering::Relaxed);
+                    let initialize = async {
+                        if let Some(denial) = managed.license_denial() {
+                            return Err(crate::automation::AutomationError::Cdp(
+                                crate::cdp::CdpError::License(denial),
+                            ));
+                        }
+                        if serde_json::to_value(managed.context().options())?
+                            == serde_json::to_value(crate::automation::ContextOptions::default())?
+                            && accept_downloads.is_none()
+                        {
+                            return Ok(None);
+                        }
+                        crate::automation::RemoteTargetDefaults::start(
+                            managed.browser(),
+                            managed.context(),
+                            accept_downloads,
+                            managed.receipt().download_directory.clone(),
+                            defaults_timeout,
+                        )
+                        .await
+                        .map(|defaults| Some(Arc::new(defaults)))
+                    }
+                    .await;
+                    let defaults = match initialize {
+                        Ok(defaults) => defaults,
+                        Err(_) => {
+                            pool.failures.fetch_add(1, Ordering::Relaxed);
+                            match managed.close_with_report().await {
+                                Ok(receipt) if receipt.termination_verified => {
+                                    pool.record_shutdown(&receipt);
+                                    entry.state.send_replace(EntryState::Failed(ApiError { status: StatusCode::BAD_GATEWAY, message: "remote target defaults could not be initialized; the browser was closed".into() }));
+                                    pool.remove_if(&key, &entry).await;
+                                }
+                                _ => pool.retain_cleanup_failure(&entry),
+                            }
+                            return;
+                        }
+                    };
+                    let mut defaults_failure = defaults.as_ref().map(|defaults| defaults.failure());
                     let receipt = managed.receipt().clone();
                     let transport = managed.browser().client().clone();
                     let (stop, _) = watch::channel(false);
@@ -608,15 +631,24 @@ impl Pool {
                         managed: AsyncMutex::new(Some(managed)),
                         lifecycle: Mutex::new(Lifecycle::default()),
                         shutdown: stop,
+                        _defaults: defaults,
                     });
-                    pool.launched.fetch_add(1, Ordering::Relaxed);
                     entry.state.send_replace(EntryState::Ready(session.clone()));
                     pool.arm_idle(&key, &entry, &session);
                     let weak_pool = Arc::downgrade(&pool);
                     let weak_entry = Arc::downgrade(&entry);
                     let weak_session = Arc::downgrade(&session);
                     tokio::spawn(async move {
-                        transport.wait_closed().await;
+                        tokio::select! {
+                            _ = transport.wait_closed() => {},
+                            _ = async {
+                                let Some(failure) = &mut defaults_failure else { std::future::pending::<()>().await; return; };
+                                loop {
+                                    if failure.borrow().is_some() { break; }
+                                    if failure.changed().await.is_err() { break; }
+                                }
+                            } => {},
+                        }
                         if let (Some(pool), Some(entry), Some(session)) = (
                             weak_pool.upgrade(),
                             weak_entry.upgrade(),
@@ -806,6 +838,20 @@ impl Pool {
         });
     }
 
+    fn record_shutdown(&self, receipt: &ShutdownReceipt) {
+        self.closed.fetch_add(1, Ordering::Relaxed);
+        if receipt.forced {
+            self.forced_terminations.fetch_add(1, Ordering::Relaxed);
+        }
+        if !receipt.exited_successfully {
+            self.unsuccessful_exits.fetch_add(1, Ordering::Relaxed);
+        }
+        *self
+            .last_shutdown
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(receipt.clone());
+    }
+
     async fn finish_close(self: &Arc<Self>, key: &str, entry: &Arc<Entry>, session: &Arc<Session>) {
         session.shutdown.send_replace(true);
         let managed = session.managed.lock().await.take();
@@ -820,17 +866,7 @@ impl Pool {
                 return;
             }
         };
-        self.closed.fetch_add(1, Ordering::Relaxed);
-        if receipt.forced {
-            self.forced_terminations.fetch_add(1, Ordering::Relaxed);
-        }
-        if !receipt.exited_successfully {
-            self.unsuccessful_exits.fetch_add(1, Ordering::Relaxed);
-        }
-        *self
-            .last_shutdown
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(receipt.clone());
+        self.record_shutdown(&receipt);
         entry.state.send_replace(EntryState::Closed(receipt));
         self.remove_if(key, entry).await;
     }
@@ -1064,6 +1100,24 @@ async fn targets(
     let targets = data
         .as_array_mut()
         .ok_or_else(|| ApiError::unavailable("engine target list is not an array"))?;
+    if let Some(defaults) = &session._defaults {
+        let visible = futures_util::future::try_join_all(targets.iter().map(|target| async {
+            let Some(id) = target.get("id").and_then(Value::as_str) else {
+                return Ok(true);
+            };
+            defaults.wait_target(id).await.map(|status| {
+                !matches!(
+                    status,
+                    crate::automation::RemoteTargetStatus::Internal
+                        | crate::automation::RemoteTargetStatus::Gone
+                )
+            })
+        }))
+        .await
+        .map_err(|_| ApiError::unavailable("target defaults are unavailable"))?;
+        let mut statuses = visible.into_iter();
+        targets.retain(|_| statuses.next().unwrap_or(false));
+    }
     for target in targets {
         if let Some(endpoint) = target.get("webSocketDebuggerUrl").and_then(Value::as_str) {
             let path = url::Url::parse(endpoint)
@@ -1167,14 +1221,33 @@ async fn websocket(
     let mut endpoint = url::Url::parse(&session.endpoint)
         .map_err(|_| ApiError::unavailable("invalid engine endpoint"))?;
     if path.starts_with("page/") {
+        if let Some(defaults) = &session._defaults {
+            let status = defaults
+                .wait_target(path.trim_start_matches("page/"))
+                .await
+                .map_err(|_| ApiError::unavailable("target defaults are unavailable"))?;
+            if matches!(
+                status,
+                crate::automation::RemoteTargetStatus::Internal
+                    | crate::automation::RemoteTargetStatus::Gone
+            ) {
+                return Err(ApiError {
+                    status: StatusCode::NOT_FOUND,
+                    message: "target is not externally available".into(),
+                });
+            }
+        }
         endpoint.set_path(&format!("/devtools/{path}"));
     }
     let stop = session.shutdown.subscribe();
     let budget = pool.options.max_message_bytes;
+    let commands = pool.options.max_in_flight_commands;
     Ok(upgrade
         .max_message_size(budget)
         .max_frame_size(budget)
-        .on_upgrade(move |socket| proxy_socket(socket, endpoint.to_string(), stop, lease, budget)))
+        .on_upgrade(move |socket| {
+            proxy_socket(socket, endpoint.to_string(), stop, lease, budget, commands)
+        }))
 }
 
 async fn proxy_socket(
@@ -1183,6 +1256,7 @@ async fn proxy_socket(
     mut stop: watch::Receiver<bool>,
     _lease: ConnectionLease,
     max_message_bytes: usize,
+    max_in_flight_commands: usize,
 ) {
     if *stop.borrow() {
         return;
@@ -1200,6 +1274,20 @@ async fn proxy_socket(
     };
     let (mut client_sink, mut client_stream) = client.split();
     let (mut engine_sink, mut engine_stream) = engine.split();
+    if let Some(defaults) = &_lease.session._defaults {
+        proxy_socket_with_defaults(
+            client_sink,
+            client_stream,
+            engine_sink,
+            engine_stream,
+            stop,
+            defaults.clone(),
+            max_message_bytes,
+            max_in_flight_commands,
+        )
+        .await;
+        return;
+    }
     let to_engine = async {
         while let Some(Ok(message)) = client_stream.next().await {
             let message = match message {
@@ -1230,4 +1318,592 @@ async fn proxy_socket(
         }
     };
     tokio::select! { _ = to_engine => {}, _ = to_client => {}, _ = stop.changed() => {} }
+}
+
+struct ProxyRequest {
+    original_id: Option<Value>,
+    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+#[derive(Default)]
+struct ProxyIds {
+    next: AtomicU64,
+    pending: Mutex<HashMap<u64, ProxyRequest>>,
+}
+
+impl ProxyIds {
+    fn command(
+        &self,
+        mut command: Value,
+        original_id: Option<Value>,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Option<EngineMessage> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed).checked_add(1)?;
+        if id > i32::MAX as u64 {
+            return None;
+        }
+        command["id"] = json!(id);
+        self.pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(
+                id,
+                ProxyRequest {
+                    original_id,
+                    _permit: permit,
+                },
+            );
+        Some(EngineMessage::Text(command.to_string().into()))
+    }
+    fn response(&self, response: &mut Value) -> bool {
+        let Some(id) = response.get("id").and_then(Value::as_u64) else {
+            return true;
+        };
+        match self
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&id)
+        {
+            Some(ProxyRequest {
+                original_id: Some(original),
+                ..
+            }) => {
+                response["id"] = original;
+                true
+            }
+            Some(ProxyRequest {
+                original_id: None, ..
+            }) => false,
+            None => true,
+        }
+    }
+}
+
+type EngineSocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+enum RelayReady {
+    Target(
+        String,
+        crate::automation::Result<crate::automation::RemoteTargetStatus>,
+    ),
+    List(crate::automation::Result<Value>, usize),
+}
+type TargetReadyFuture = Pin<Box<dyn Future<Output = RelayReady> + Send>>;
+
+fn message_target(value: &Value, sessions: &HashMap<String, String>) -> Option<String> {
+    value
+        .pointer("/params/targetInfo/targetId")
+        .and_then(Value::as_str)
+        .or_else(|| value.pointer("/params/targetId").and_then(Value::as_str))
+        .or_else(|| {
+            value
+                .pointer("/result/targetInfo/targetId")
+                .and_then(Value::as_str)
+        })
+        .or_else(|| value.pointer("/result/targetId").and_then(Value::as_str))
+        .map(str::to_owned)
+        .or_else(|| {
+            value
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .and_then(|session| sessions.get(session))
+                .cloned()
+        })
+        .or_else(|| {
+            value
+                .pointer("/params/sessionId")
+                .and_then(Value::as_str)
+                .and_then(|session| sessions.get(session))
+                .cloned()
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn proxy_socket_with_defaults(
+    mut client_sink: futures_util::stream::SplitSink<WebSocket, ClientMessage>,
+    mut client_stream: futures_util::stream::SplitStream<WebSocket>,
+    mut engine_sink: futures_util::stream::SplitSink<EngineSocket, EngineMessage>,
+    mut engine_stream: futures_util::stream::SplitStream<EngineSocket>,
+    mut stop: watch::Receiver<bool>,
+    defaults: Arc<crate::automation::RemoteTargetDefaults>,
+    budget: usize,
+    max_in_flight_commands: usize,
+) {
+    use crate::automation::RemoteTargetStatus;
+    let ids = Arc::new(ProxyIds::default());
+    let capacity = Arc::new(tokio::sync::Semaphore::new(max_in_flight_commands));
+    let (outbound, mut messages) = tokio::sync::mpsc::channel(max_in_flight_commands);
+    let writing = async {
+        while let Some(message) = messages.recv().await {
+            if engine_sink.send(message).await.is_err() {
+                break;
+            }
+        }
+    };
+    let send = outbound.clone();
+    let command_ids = ids.clone();
+    let from_client = async move {
+        while let Some(Ok(message)) = client_stream.next().await {
+            let message = match message {
+                ClientMessage::Text(text) => {
+                    if let Ok(value) = serde_json::from_str::<Value>(&text)
+                        && let Some(id) = value
+                            .get("id")
+                            .filter(|id| id.is_i64() || id.is_u64())
+                            .cloned()
+                    {
+                        let Ok(permit) = capacity.clone().acquire_owned().await else {
+                            break;
+                        };
+                        let Some(message) = command_ids.command(value, Some(id), Some(permit))
+                        else {
+                            break;
+                        };
+                        message
+                    } else {
+                        EngineMessage::Text(text.to_string().into())
+                    }
+                }
+                ClientMessage::Binary(value) => EngineMessage::Binary(value),
+                ClientMessage::Ping(value) => EngineMessage::Ping(value),
+                ClientMessage::Pong(value) => EngineMessage::Pong(value),
+                ClientMessage::Close(_) => break,
+            };
+            if send.send(message).await.is_err() {
+                break;
+            }
+        }
+    };
+    let to_client = async {
+        let mut waiting = FuturesUnordered::<TargetReadyFuture>::new();
+        let mut queued = HashMap::<String, VecDeque<Value>>::new();
+        let mut sessions = HashMap::<String, String>::new();
+        let mut initialized = HashMap::<String, RemoteTargetStatus>::new();
+        let mut buffered = 0usize;
+        loop {
+            let values = tokio::select! {
+                completed = waiting.next(), if !waiting.is_empty() => {
+                    match completed {
+                        Some(RelayReady::Target(target, Ok(status))) => {
+                            initialized.insert(target.clone(), status);
+                            let values = queued.remove(&target).unwrap_or_default();
+                            for value in &values { buffered = buffered.saturating_sub(value.to_string().len()); }
+                            values
+                        }
+                        Some(RelayReady::List(Ok(value), size)) => { buffered = buffered.saturating_sub(size); VecDeque::from([value]) },
+                        _ => { let _ = client_sink.send(ClientMessage::Close(Some(axum::extract::ws::CloseFrame { code: 1011, reason: "target defaults initialization failed".into() }))).await; break; }
+                    }
+                }
+                message = engine_stream.next() => {
+                    let Some(Ok(message)) = message else { break; };
+                    match message {
+                        EngineMessage::Text(text) => {
+                            let Ok(mut value) = serde_json::from_str::<Value>(&text) else { if client_sink.send(ClientMessage::Text(text.to_string().into())).await.is_err() { break; } continue; };
+                            if !ids.response(&mut value) { continue; }
+                            if let Some(infos) = value.pointer("/result/targetInfos").and_then(Value::as_array) {
+                                let targets: Vec<String> = infos.iter().filter_map(|info| info.get("targetId").and_then(Value::as_str).map(str::to_owned)).collect();
+                                let size = value.to_string().len(); buffered = buffered.saturating_add(size);
+                                if buffered > budget { let _ = client_sink.send(ClientMessage::Close(Some(axum::extract::ws::CloseFrame { code: 1013, reason: "target initialization buffer budget exceeded".into() }))).await; break; }
+                                let defaults = defaults.clone();
+                                waiting.push(Box::pin(async move {
+                                    let statuses = futures_util::future::try_join_all(targets.iter().map(|target| defaults.wait_target(target))).await;
+                                    let result = statuses.map(|statuses| {
+                                        let statuses: HashMap<String, RemoteTargetStatus> = targets.into_iter().zip(statuses).collect();
+                                        if let Some(infos) = value.pointer_mut("/result/targetInfos").and_then(Value::as_array_mut) {
+                                            infos.retain(|info| !matches!(info.get("targetId").and_then(Value::as_str).and_then(|id| statuses.get(id)), Some(RemoteTargetStatus::Internal | RemoteTargetStatus::Gone)));
+                                        }
+                                        value
+                                    });
+                                    RelayReady::List(result, size)
+                                }));
+                                continue;
+                            }
+                            let method = value.get("method").and_then(Value::as_str).unwrap_or("");
+                            if method == "Target.attachedToTarget" && let (Some(session), Some(target)) = (value.pointer("/params/sessionId").and_then(Value::as_str), value.pointer("/params/targetInfo/targetId").and_then(Value::as_str)) { sessions.insert(session.to_owned(), target.to_owned()); }
+                            let target = message_target(&value, &sessions);
+                            let gate = matches!(method, "Target.attachedToTarget" | "Target.targetCreated" | "Target.targetInfoChanged") || value.pointer("/result/targetId").is_some() || value.pointer("/result/targetInfo").is_some();
+                            if let Some(target) = target && (gate || queued.contains_key(&target)) && !initialized.contains_key(&target) {
+                                if !queued.contains_key(&target) {
+                                    let owned = defaults.clone(); let key = target.clone();
+                                    waiting.push(Box::pin(async move { let result = owned.wait_target(&key).await; RelayReady::Target(key, result) }));
+                                }
+                                buffered = buffered.saturating_add(value.to_string().len());
+                                if buffered > budget { let _ = client_sink.send(ClientMessage::Close(Some(axum::extract::ws::CloseFrame { code: 1013, reason: "target initialization buffer budget exceeded".into() }))).await; break; }
+                                queued.entry(target).or_default().push_back(value); continue;
+                            }
+                            VecDeque::from([value])
+                        }
+                        EngineMessage::Binary(value) => { if client_sink.send(ClientMessage::Binary(value)).await.is_err() { break; } continue; },
+                        EngineMessage::Ping(value) => { if client_sink.send(ClientMessage::Ping(value)).await.is_err() { break; } continue; },
+                        EngineMessage::Pong(value) => { if client_sink.send(ClientMessage::Pong(value)).await.is_err() { break; } continue; },
+                        EngineMessage::Close(_) => break,
+                        EngineMessage::Frame(_) => continue,
+                    }
+                }
+            };
+            for value in values {
+                let method = value.get("method").and_then(Value::as_str).unwrap_or("");
+                let target = message_target(&value, &sessions);
+                let internal = target.as_ref().and_then(|target| initialized.get(target))
+                    == Some(&RemoteTargetStatus::Internal);
+                if internal
+                    && method == "Target.attachedToTarget"
+                    && let Some(session) =
+                        value.pointer("/params/sessionId").and_then(Value::as_str)
+                {
+                    for command in [
+                        json!({"method": "Runtime.runIfWaitingForDebugger", "params": {}, "sessionId": session}),
+                        json!({"method": "Target.detachFromTarget", "params": {"sessionId": session}}),
+                    ] {
+                        let Some(command) = ids.command(command, None, None) else {
+                            return;
+                        };
+                        if outbound.send(command).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                if method == "Target.detachedFromTarget"
+                    && let Some(session) =
+                        value.pointer("/params/sessionId").and_then(Value::as_str)
+                {
+                    sessions.remove(session);
+                }
+                if method == "Target.targetDestroyed"
+                    && let Some(target) = &target
+                {
+                    initialized.remove(target);
+                }
+                if !internal
+                    && client_sink
+                        .send(ClientMessage::Text(value.to_string().into()))
+                        .await
+                        .is_err()
+                {
+                    return;
+                }
+            }
+        }
+    };
+    tokio::select! { _ = writing => {}, _ = from_client => {}, _ = to_client => {}, _ = stop.changed() => {} }
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::*;
+    use crate::automation::{
+        Browser, ContextOptions, OriginStorage, RemoteTargetDefaults, StorageEntry, StorageState,
+    };
+    use tokio::sync::mpsc;
+
+    fn send(peers: &HashMap<usize, mpsc::UnboundedSender<Value>>, peer: usize, value: Value) {
+        if let Some(sender) = peers.get(&peer) {
+            let _ = sender.send(value);
+        }
+    }
+    fn answer(
+        peers: &HashMap<usize, mpsc::UnboundedSender<Value>>,
+        peer: usize,
+        request: &Value,
+        result: Value,
+    ) {
+        send(
+            peers,
+            peer,
+            json!({"id": request["id"], "sessionId": request["sessionId"], "result": result}),
+        );
+    }
+    fn navigate(
+        peers: &HashMap<usize, mpsc::UnboundedSender<Value>>,
+        peer: usize,
+        request: &Value,
+    ) {
+        answer(
+            peers,
+            peer,
+            request,
+            json!({"frameId": "frame", "loaderId": "loader"}),
+        );
+        send(
+            peers,
+            peer,
+            json!({"method": "Fetch.requestPaused", "sessionId": request["sessionId"], "params": {"requestId": "navigation"}}),
+        );
+    }
+
+    // Protocol fixture: navigation cannot finish until both independently
+    // attached CDP clients resume the storage helper. No rendering is simulated.
+    async fn bridge_engine(listener: TcpListener, recorded: Arc<Mutex<Vec<(usize, Value)>>>) {
+        let (commands, mut incoming) = mpsc::unbounded_channel::<(usize, Value)>();
+        let mut connections = tokio::task::JoinSet::new();
+        let mut peers = HashMap::new();
+        let mut auto_attach = std::collections::HashSet::new();
+        let mut targets = HashMap::<String, Value>::new();
+        let mut sessions = HashMap::<String, String>::new();
+        let mut resumed = std::collections::HashSet::new();
+        let mut pending_navigation = Vec::<(usize, Value)>::new();
+        let mut helper = 0usize;
+        let mut next_peer = 0usize;
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let Ok((tcp, _)) = accepted else { break; };
+                    let peer = next_peer; next_peer += 1;
+                    let (events, mut outgoing) = mpsc::unbounded_channel::<Value>(); peers.insert(peer, events);
+                    let commands = commands.clone();
+                    connections.spawn(async move {
+                        let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                        loop { tokio::select! {
+                            message = socket.next() => match message { Some(Ok(EngineMessage::Text(text))) => { let _ = commands.send((peer, serde_json::from_str(&text).unwrap())); }, _ => break },
+                            event = outgoing.recv() => { let Some(event) = event else { break; }; if socket.send(EngineMessage::Text(event.to_string().into())).await.is_err() { break; } }
+                        } }
+                    });
+                }
+                command = incoming.recv() => {
+                    let Some((peer, request)) = command else { break; };
+                    recorded.lock().unwrap().push((peer, request.clone()));
+                    let session = request["sessionId"].as_str().unwrap_or("").to_owned();
+                    let result = match request["method"].as_str().unwrap() {
+                        "Browser.getVersion" => json!({"userAgent": "WireFixture/1.0"}),
+                        "Target.getBrowserContexts" => json!({"browserContextIds": ["isolated"]}),
+                        "Target.setAutoAttach" => { if session.is_empty() && request["params"]["autoAttach"] == true { auto_attach.insert(peer); } json!({}) },
+                        "Target.getTargetInfo" => { let target = request["params"]["targetId"].as_str().unwrap_or("browser"); json!({"targetInfo": targets.get(target).cloned().unwrap_or_else(|| json!({"targetId": target, "type": "browser"}))}) },
+                        "Target.getTargets" => { let mut infos: Vec<Value> = targets.values().cloned().collect(); infos.push(json!({"targetId": "browser", "type": "browser"})); json!({"targetInfos": infos}) },
+                        "Target.createTarget" => {
+                            let target = if peer == 0 { helper += 1; format!("helper-{helper}") } else { "user-page".into() };
+                            let info = json!({"targetId": target, "type": "page", "url": "about:blank", "browserContextId": request["params"]["browserContextId"]});
+                            targets.insert(target.clone(), info.clone());
+                            for attached_peer in &auto_attach {
+                                let session = format!("auto-{attached_peer}-{target}"); sessions.insert(session.clone(), target.clone());
+                                send(&peers, *attached_peer, json!({"method": "Target.targetCreated", "params": {"targetInfo": info}}));
+                                send(&peers, *attached_peer, json!({"method": "Target.attachedToTarget", "params": {"sessionId": session, "targetInfo": info, "waitingForDebugger": true}}));
+                            }
+                            json!({"targetId": target})
+                        }
+                        "Target.attachToTarget" => { let target = request["params"]["targetId"].as_str().unwrap(); let session = format!("control-{target}"); sessions.insert(session.clone(), target.to_owned()); json!({"sessionId": session}) },
+                        "Runtime.runIfWaitingForDebugger" => {
+                            resumed.insert(session.clone()); let mut remaining = Vec::new();
+                            for (pending_peer, pending) in pending_navigation.drain(..) {
+                                let target = sessions.get(pending["sessionId"].as_str().unwrap()).unwrap();
+                                if auto_attach.iter().all(|peer| resumed.contains(&format!("auto-{peer}-{target}"))) { navigate(&peers, pending_peer, &pending); } else { remaining.push((pending_peer, pending)); }
+                            }
+                            pending_navigation = remaining; json!({})
+                        }
+                        "Page.getFrameTree" => json!({"frameTree": {"frame": {"id": "frame"}}}),
+                        "Page.createIsolatedWorld" => json!({"executionContextId": 1}),
+                        "Page.navigate" => {
+                            let target = sessions.get(&session).unwrap();
+                            if auto_attach.iter().all(|peer| resumed.contains(&format!("auto-{peer}-{target}"))) { navigate(&peers, peer, &request); } else { pending_navigation.push((peer, request)); }
+                            continue;
+                        }
+                        "Fetch.fulfillRequest" => { send(&peers, peer, json!({"method": "Page.lifecycleEvent", "sessionId": session, "params": {"frameId": "frame", "loaderId": "loader", "name": "load"}})); json!({}) },
+                        "Runtime.evaluate" => {
+                            let expression = request["params"]["expression"].as_str().unwrap();
+                            let value = if expression.contains("if (!/^https?") { Value::Null } else if expression.contains("Object.keys(localStorage)") { json!({"origin": "https://storage.test", "localStorage": [{"name": "saved", "value": "seeded"}]}) } else { json!(true) };
+                            json!({"result": {"type": "object", "value": value}})
+                        }
+                        "Target.closeTarget" => {
+                            let target = request["params"]["targetId"].as_str().unwrap();
+                            // Keep the later helper in the discovery snapshot,
+                            // modeling a list captured just before its closure.
+                            if auto_attach.is_empty() { targets.remove(target); }
+                            for attached_peer in &auto_attach {
+                                send(&peers, *attached_peer, json!({"method": "Target.detachedFromTarget", "params": {"sessionId": format!("auto-{attached_peer}-{target}"), "targetId": target}}));
+                                send(&peers, *attached_peer, json!({"method": "Target.targetDestroyed", "params": {"targetId": target}}));
+                            }
+                            json!({"success": true})
+                        }
+                        "Target.detachFromTarget" => { send(&peers, peer, json!({"method": "Target.detachedFromTarget", "params": {"sessionId": request["params"]["sessionId"]}})); json!({}) },
+                        _ => json!({}),
+                    };
+                    answer(&peers, peer, &request, result);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn independent_remote_attachment_resumes_hidden_helpers_before_exposing_initialized_pages()
+     {
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("ws://{}/engine", backend.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let backend_worker = tokio::spawn(bridge_engine(backend, requests.clone()));
+        let browser = Browser::connect(&endpoint).await.unwrap();
+        let context = browser
+            .default_context(ContextOptions {
+                offline: true,
+                java_script_enabled: Some(false),
+                storage_state: Some(StorageState {
+                    cookies: Vec::new(),
+                    origins: vec![OriginStorage {
+                        origin: "https://storage.test".into(),
+                        indexed_db: None,
+                        local_storage: vec![StorageEntry {
+                            name: "saved".into(),
+                            value: "seeded".into(),
+                        }],
+                    }],
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let bridge = Arc::new(
+            RemoteTargetDefaults::start(&browser, &context, None, None, Duration::from_secs(3))
+                .await
+                .unwrap(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let public = format!("ws://{}/relay", listener.local_addr().unwrap());
+        let route_bridge = bridge.clone();
+        let (stop, _) = watch::channel(false);
+        let route_stop = stop.clone();
+        let router = Router::new().route(
+            "/relay",
+            get(move |upgrade: WebSocketUpgrade| {
+                let endpoint = endpoint.clone();
+                let bridge = route_bridge.clone();
+                let stop = route_stop.subscribe();
+                async move {
+                    upgrade.on_upgrade(move |socket| async move {
+                        let (engine, _) = tokio_tungstenite::connect_async(endpoint).await.unwrap();
+                        let (sink, stream) = socket.split();
+                        let (engine_sink, engine_stream) = engine.split();
+                        proxy_socket_with_defaults(
+                            sink,
+                            stream,
+                            engine_sink,
+                            engine_stream,
+                            stop,
+                            bridge,
+                            1024 * 1024,
+                            1,
+                        )
+                        .await;
+                    })
+                }
+            }),
+        );
+        let frontend = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let (mut socket, _) = tokio_tungstenite::connect_async(public).await.unwrap();
+        socket.send(EngineMessage::Text(json!({"id": 73, "method": "Target.setAutoAttach", "params": {"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true}}).to_string().into())).await.unwrap();
+        let setup: Value =
+            serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(setup["id"], 73);
+        for request in [
+            json!({"id": 1, "method": "Target.createTarget", "params": {"url": "about:blank", "browserContextId": "isolated"}}),
+            json!({"id": 2, "method": "Browser.getVersion", "params": {}}),
+        ] {
+            socket
+                .send(EngineMessage::Text(request.to_string().into()))
+                .await
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut replies = std::collections::HashSet::new();
+            let mut attached = false;
+            while replies.len() != 2 || !attached {
+                let message = socket.next().await.unwrap().unwrap();
+                let value: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+                assert!(
+                    !value.to_string().contains("helper-"),
+                    "internal target escaped: {value}"
+                );
+                if let Some(id) = value["id"].as_u64() {
+                    assert!([1, 2].contains(&id), "internal response escaped: {value}");
+                    replies.insert(id);
+                }
+                if value["method"] == "Target.attachedToTarget" {
+                    attached = true;
+                    assert_eq!(value["params"]["sessionId"], "auto-1-user-page");
+                }
+            }
+        })
+        .await
+        .unwrap();
+        socket
+            .send(EngineMessage::Text(
+                json!({"id": 3, "method": "Target.getTargets", "params": {}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let listed = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let message = socket.next().await.unwrap().unwrap();
+                let value: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+                if value["id"] == 3 {
+                    break value;
+                }
+                assert!(!value.to_string().contains("helper-"));
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!listed.to_string().contains("helper-2"));
+        assert!(
+            listed["result"]["targetInfos"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|info| info["type"] == "browser"),
+            "unhandled target types must pass through"
+        );
+        {
+            let requests = requests.lock().unwrap();
+            let restore = requests
+                .iter()
+                .position(|(peer, request)| {
+                    *peer == 0
+                        && request["sessionId"] == "control-helper-2"
+                        && request["params"]["expression"]
+                            .as_str()
+                            .is_some_and(|value| value.contains("localStorage.setItem"))
+                })
+                .unwrap();
+            let resume = requests
+                .iter()
+                .position(|(peer, request)| {
+                    *peer == 0
+                        && request["sessionId"] == "auto-0-user-page"
+                        && request["method"] == "Runtime.runIfWaitingForDebugger"
+                })
+                .unwrap();
+            assert!(
+                restore < resume,
+                "storage restore must precede author script execution"
+            );
+            for method in [
+                "Network.emulateNetworkConditions",
+                "Emulation.setScriptExecutionDisabled",
+            ] {
+                assert!(requests[..resume].iter().any(|(peer, request)| *peer == 0
+                    && request["sessionId"] == "auto-0-user-page"
+                    && request["method"] == method));
+                assert!(
+                    !requests
+                        .iter()
+                        .any(|(_, request)| request["sessionId"] == "control-helper-2"
+                            && request["method"] == method)
+                );
+            }
+            assert!(requests.iter().any(|(peer, request)| *peer == 1
+                && request["sessionId"] == "auto-1-helper-2"
+                && request["method"] == "Runtime.runIfWaitingForDebugger"));
+            assert!(requests.iter().any(|(peer, request)| *peer == 1
+                && request["params"]["sessionId"] == "auto-1-helper-2"
+                && request["method"] == "Target.detachFromTarget"));
+        }
+        socket.close(None).await.unwrap();
+        stop.send_replace(true);
+        frontend.abort();
+        drop(bridge);
+        browser.disconnect();
+        backend_worker.abort();
+    }
 }

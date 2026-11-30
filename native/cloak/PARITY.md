@@ -1,120 +1,118 @@
-# CloakBrowser parity contract
+# Functional coverage and Rust conversion
 
-Reference: [CloakHQ/CloakBrowser at
-8a5dafd5520f003f4ec646589694f1e943ce83b1](https://github.com/CloakHQ/CloakBrowser/tree/8a5dafd5520f003f4ec646589694f1e943ce83b1),
-wrapper 0.7.3, inspected November 29, 2026. The complete target remains literal
-feature parity implemented in Rust. This checkpoint is **not full parity**.
+Reference: [CloakBrowser 0.7.3 at commit
+8a5dafd5520f003f4ec646589694f1e943ce83b1](https://github.com/CloakHQ/CloakBrowser/tree/8a5dafd5520f003f4ec646589694f1e943ce83b1).
 
-## Evidence rules
+The owner's current scope permits retaining components before their Rust
+conversion and excludes end-user distribution. This implementation therefore
+provides three explicit paths: native Rust control APIs, the complete retained
+upstream SDK/tool surface, and a caller-supplied Cloak engine for its engine-level
+behavior. The existing Servo desktop remains a separate native integration.
 
-1. A typed configuration field establishes configuration support only.
-2. A generated engine switch does not implement the corresponding engine patch.
-3. A local protocol/proxy fixture establishes that tested transport contract.
-4. A real Chromium run establishes the tested external CDP workflow; it does not
-   establish native Servo compatibility or a Rust rendering engine.
-5. A detection service result must identify engine build, test, time and result.
-   No reCAPTCHA score, Cloudflare result, TLS equivalence or universal detection
-   pass is claimed by this change.
-6. `parity --require-complete` remains failing until all required engine and
-   end-to-end acceptance rows are closed with evidence.
+## Complete public component preservation
 
-## Control and product coverage
+`compat/upstream` contains all **249 tracked source, test, build, documentation and
+configuration files** from the pinned reference. Each file is unchanged and
+identified by its original Git blob, SHA-256 and byte count in
+`compat/manifest.json`. The original documentation images are retained too.
+The original MIT and binary-license notices are retained. No executable feature
+or SDK integration was omitted because it is not Rust yet.
 
-| Reference behavior | Rust implementation | Remaining acceptance or work |
+`noxviola-cloak compat verify` checks the snapshot. The Rust driver also verifies
+it before invoking Python, the original server, diagnostics, the Widevine helper,
+the built JavaScript CLI or the .NET CLI. Library users can use the complete
+retained Python/JavaScript/.NET packages directly. See `compat/README.md`.
+
+## Feature-to-implementation map
+
+| Reference feature | Native Rust implementation | Retained complete behavior / conversion milestone |
 | --- | --- | --- |
-| Headless/headed launch; explicit binary; lifecycle | `runtime.rs`, CLI `run` | Run process cancellation, shutdown and persistence tests on hosted browser; Windows/macOS runtime qualification |
-| Context and persistent-context convenience | `ManagedBrowser`, `Browser`, `Context` | Full upstream Playwright API/drop-in language bindings are not implemented |
-| Sync and async APIs | Async Rust, dedicated blocking Browser/Context/Page/Locator facade and CLI | Real browser acceptance of both Rust execution models; upstream language bindings remain separate |
-| Persistent seed and override precedence | `profile.rs`, `config.rs`; `.cloakbrowser-seed` interoperability | Stored seed does not alter native fingerprint surfaces |
-| Stable identity and profile ownership | Exclusive OS lease, atomic seed publication, strict path/name checks | Native browser-observed site-storage isolation and migration qualification |
-| Portable native profiles | Real Servo storage/session directory selected at startup; legacy default retained | Full rendered native browser acceptance remains open |
-| HTTP/HTTPS/SOCKS5 proxies and auth | Native Rust gateway, remote SOCKS DNS, verified HTTPS, explicit bypass | Browser HTTP/HTTPS/WebSocket/WebRTC path verification and per-context proxy qualification |
-| GeoIP and explicit locale/timezone precedence | On-demand exit query through proxy, local MMDB reader, country mapping | Real licensed MMDB dataset fixture and live proxy egress validation |
-| Explicit and automatic WebRTC IP | Validated engine requirement and shared resolved exit IP | Native ICE/WebRTC implementation and leak-observation tests |
-| Context cookies and localStorage import/export | Actual CDP storage APIs and one-time origin initialization | Full IndexedDB storage-state parity and encrypted/native session migration |
-| Persistent browser storage | Owned real engine profile with graceful shutdown | Cookies, service worker, IndexedDB, cache and history across real restarts |
-| Extensions | Manifest/path validation and external-engine loading switches | Chrome extension API implementation and native Servo compatibility; real restart/extension test |
-| Permissions, headers, viewport, locale, timezone, geolocation, media preferences | Typed options and real CDP application on new pages | Renderer-specific coherence, per-context failure isolation and all Playwright context options |
-| Human mouse, clicks and drag primitives | Seeded Bézier/Fitts-law plans, real timed CDP dispatch | Additional real-element/frame/drag acceptance and detection-service measurement |
-| Human keyboard | Key rollover, modifiers, Unicode, corrected optional typos; cancellation release | Every layout/IME/platform and upstream keyboard override combination |
-| Human wheel scrolling | Native notches, exact-total remainder mode, timed wheel dispatch | Full automatic nested-scroller actionability and upstream locator pipeline |
-| Locators and isolated-world DOM operations | CSS reads/actions, strict element count and actionability | Role/text/test-ID locators, complete frame chaining and all Playwright methods |
-| CDP transport | Concurrent request IDs, session routing, deadlines, bounded events with explicit lag | Protocol interop with every named upstream client |
-| Multi-profile CDP service | Rust pool, discovery, authenticated WebSocket forwarding, explicit close, optional idle timer, cleanup receipts and capacity quarantine | Real process pool/Playwright/Puppeteer integration; raw-CDP page defaults are explicitly rejected until a target attachment bridge exists |
-| Version/channel/platform and authenticity | Signed version/platform-bound original Noxviola artifact manifest | Production Noxviola release service, trusted release key and published signed artifacts |
-| Artifact extraction/cache integrity | Staged verified installation, budgets, complete signed content verification | Real native release bundle and restore/install acceptance on all OS targets |
-| Install/update/info/cache management | Verify/install/info CLI; no silent background work | Release-channel discovery, update policy and reviewed cache cleanup CLI |
-| Licensing and paid-tier routing | External binary/license remains caller-owned | No Cloak account acquisition or entitlement bypass; original Noxviola needs no Cloak license |
-| Widevine and font diagnostics | No proprietary media module bundled | Host CDM integration, font/persona validation and media acceptance |
-| Packaging | Rust CLI workflow for Linux/Windows/macOS | Native desktop packages, ARM runners, Docker/Nix/Lambda and signed end-user releases |
+| Headless/headed and explicit executable launch | `runtime.rs`, typed options and CLI; cancellation and owned cleanup | Original launch families in all three SDKs; R1 |
+| Sync/async context and persistent-context APIs | Managed browser, Context and blocking facade; profile leases | Exact returned Playwright/Puppeteer/.NET object surfaces; R1 |
+| Fingerprint seeds and option precedence | Stable `.cloakbrowser-seed`, raw/typed merging, all 21 public fingerprint switches | Effect supplied by selected Cloak engine; R6 |
+| Engine extras | Raw flags, FakeShadowRoot and license-routing switches | Selected engine's closed-shadow and routing implementation; R6 |
+| Profile isolation and portable native storage | Shared process lease, safe session storage, actual Servo storage-root selection | Full rendered desktop and native-engine qualification; R7 |
+| Authenticated HTTP/HTTPS/SOCKS proxy | Rust gateway for stock Chromium; native proxy argument for selected Cloak | Cloak's UDP ASSOCIATE, QUIC, transparent proxy and DNS path retained; R6 |
+| GeoIP and WebRTC auto | Proxy-aware exit lookup, local MMDB, explicit override precedence, compatible timeout environment | Original database acquisition and refresh; R4 |
+| Context geometry and presentation | Viewport, screen, scale, touch/mobile, media preferences, locale and timezone | All additional SDK context options remain available through retained SDKs; R1 |
+| Context policy and authentication | Permissions, geolocation, headers, offline, JS, HTTPS errors, CSP, service workers and origin-scoped HTTP credentials | Complete original SDK options; R1 |
+| Cookies and authenticated session state | Cookies, localStorage, opt-in IndexedDB schema/codec and context restore | Complete original SDK storage-state methods; R1 |
+| Native page/locator actions | Navigation, evaluation, screenshots/PDF, input, CSS queries, selection, focus, visibility/state waits and action methods | Full selectors, frames/OOPIF, element handles, SDK object identity/delegation; R1 |
+| Request, routing and observation APIs | Raw CDP and event subscriptions | Original API request contexts, routing/interception, workers, downloads, tracing, HAR and video; R1 |
+| Human input | Seeded Fitts/Bézier planner, click/key/wheel timing, presets, cancellation-safe CDP dispatch | Complete per-call configuration, actionability, frame/locator/element-handle interception and all SDK actions; R2 |
+| License lookup and denial handling | Parameter/environment/cache precedence, replacement environment, unique status file, pre/post-CDP guards, typed denial codes and cleanup | Original validation, tier/session reporting, key claim, login/logout; R3 |
+| Binary/channel/version resolution | Explicit caller binary and compatible executable environment variable; original Noxviola signed-artifact verifier | Complete upstream stable/preview/account-aware resolver, vendor checksum protocol and cache tools; R3 |
+| Widevine and diagnostics | Existing CDM discovery/hints, redacted local info/doctor and explicit GeoIP diagnostics | Original acquisition helper, font/system checks and account-aware diagnostics; R3/R4 |
+| CDP pool and discovery | Lazy isolated sessions, concurrent launch deduplication, bounded relay, host/origin/token checks, close receipts | Exact original server query/default/forwarded-URL semantics and daemon idle exit; R5 |
+| Remote-client target initialization | Recursive autoattach, settings before author scripts, storage once per context, hidden helper targets and client-ID preservation | Original server also retained as executable command; R5 |
+| Framework integrations | Standard CDP endpoint and native Rust APIs | All Browser Use, LangChain, Crawl4AI, Crawlee, Scrapling, Selenium, undetected-chromedriver, agent-browser, Stagehand and Lambda sources; R5 |
+| Development/deployment tooling | Rust CLI, source verifier and hosted platform workflow | Docker, entrypoint/Xvfb, Nix, Lambda, original tests and build metadata; R5 |
+| Source-patched fingerprint engine | Explicit caller-owned Cloak integration; native proxy and option paths preserved | Engine behavior comes from that executable until Rust engine replacement passes R6 |
+| End-user distribution | Outside the owner's current scope | Excluded; no signed public browser release is asserted |
 
-## Engine behavior still required
+The full milestone definitions and acceptance criteria are in
+`compat/conversion-milestones.json`. A replacement does not remove its retained
+component until that component's complete behavior is accepted.
 
-The upstream repository supplies MIT wrappers and a separate proprietary
-Chromium binary; the 87 claimed Chromium patch sources are not present there.
-The reference distinguishes source patches from JavaScript shims. Noxviola must
-implement and test these inside its selected native engine before claiming parity:
+## Engine conversion specification
 
-| Surface | Required observed behavior |
+The public reference contains wrappers, tooling and tests. Its separately
+licensed Chromium executable supplies the described 87 source patches; those
+patch implementation sources are not in this repository. The selected external
+engine carries these behaviors now. R6 tracks their Rust replacement:
+
+| Surface | Required replacement behavior |
 | --- | --- |
-| Canvas | Deterministic seed-dependent pixel results with context/API coherence |
-| WebGL/GPU | Vendor/renderer/capabilities, supported extensions and readback noise coherence |
-| Audio | Stable audio fingerprint perturbation without broken media or sample corruption |
-| Fonts | OS/persona-compatible enumeration, fallback, rendering and measurement |
-| Hardware | Hardware concurrency, device memory, platform and platform-version consistency |
-| Screen/window | Inner/outer/display/taskbar dimensions, device pixel ratio and touch coherence |
-| Navigator/automation | Webdriver/plugins/chrome object, UA/client hints, CDP exposure and input behavior |
-| WebRTC | Explicit/automatic egress identity with ICE candidate and route verification |
-| Network timing | Seeded timing behavior without violating browser API semantics |
-| TLS/HTTP | Measured supported protocol/TLS fingerprint equivalence for the complete request path |
-| Storage | Quota reporting, portable cookies, actual session isolation and durable recovery |
-| Proxy/DNS | Transparent proxy and DNS/DoH behavior across all engine network paths |
-| Speech | Persona-appropriate voice enumeration and synthesis |
-| Shadow DOM | Configurable access equivalent to upstream's closed-shadow-root support |
-| Search/cookies | Default/custom search, third-party-cookie controls and native browser UI integration |
+| Canvas, WebGL and GPU | Stable seed-dependent output, coherent vendor/renderer/capabilities, extensions and pixel readback |
+| Audio and fonts | Stable fingerprint behavior, persona-compatible enumeration/measurement, preserved media quality |
+| Hardware and screen | Consistent concurrency, memory, platform/version, display/window/taskbar, pixel ratio and touch values |
+| Navigator and automation | Coherent webdriver/plugins/chrome object, UA/client hints, CDP exposure and input behavior |
+| WebRTC and network timing | Explicit/automatic egress identity, verified ICE routes and consistent timing without broken API semantics |
+| TLS and HTTP | Measured protocol/fingerprint behavior across the complete network path |
+| Storage | Portable cookies, quota behavior, actual isolation and durable recovery |
+| Proxy and DNS | Native UDP/QUIC, transparent proxy and DNS/DoH behavior across engine requests |
+| Speech, shadows and browser controls | Voice enumeration/synthesis, closed-shadow control, search and third-party-cookie options |
+| Extensions and media | Real extension APIs, authorized CDM integration and playback |
 
-The existing Servo dependency also uses non-Rust components such as SpiderMonkey
-and platform media/graphics libraries. A claim that the entire browser stack is
-literally pure Rust needs a dependency/engine replacement qualification, not a
-different label on those existing components.
+R7 also tracks the existing Servo stack's non-Rust dependencies, including
+SpiderMonkey and platform media/graphics components. Rust orchestration does
+not change the implementation language of an external engine.
 
-## Deliberate behavior differences
+## Native defaults and exact upstream behavior
 
-- Sandboxing is enabled by default. `--no-sandbox` is an explicit environment
-  option and is never an implicit stealth shortcut.
-- A corrupt persisted fingerprint seed is preserved and reported as an error.
-  It is not silently replaced with a new identity.
-- Invalid signatures, mismatched versions, tampered cached support files and
-  unsupported engine capabilities fail visibly.
-- No background update polling is introduced. Idle server expiry, when enabled,
-  uses an activity-triggered one-shot timer.
-- Locale/timezone emulation on a stock external CDP browser is distinguished
-  from Cloak's source-level engine behavior.
-- Unknown requested context options survive parsing and are rejected by an
-  adapter that cannot apply them; unknown launch fields fail parsing.
+The native API keeps sandboxing enabled unless explicitly disabled, preserves a
+corrupt seed instead of replacing it, and keeps simulated typos opt-in. The
+retained adapters preserve the exact upstream defaults. These differences are
+visible choices, not silently discarded features.
 
-## Reproducible validation
+The native server rejects unsupported context fields and client-only base-URL
+metadata instead of accepting settings it cannot apply. The retained SDKs and
+original server remain available for the full upstream option surface. Native
+info/doctor distinguishes discovering a key from validating its entitlement.
 
-```sh
-cargo test --locked --all-targets
-cargo clippy --locked --all-targets -- -D warnings
-cargo fmt --all -- --check
-cargo test --locked --no-default-features --lib --test profile_contract --test native_profile_contract --test native_session_contract
-NOXVIOLA_TEST_BROWSER=/path/to/isolated/chrome cargo test --locked --tests -- --ignored --nocapture --test-threads=1
-```
+## Evidence and gates
 
-Local browser execution in the development container encountered an OS-level
-`socket() failed: Operation not permitted` before Chrome created its endpoint.
-That run supplies no browser acceptance evidence. The runtime suite is also
-provided as a GitHub Actions job; its exact result must be recorded rather than
-assuming success from the workflow file.
+`VALIDATION.md` records actual test/build results and hosted run links. Native
+wire and process fixtures verify the contracts they exercise. A real stock
+Chromium test verifies its tested browser workflow. Licensed-engine and native
+rendered-desktop qualification remain separate evidence categories.
 
-## Primary source links
+`parity.json` keeps source preservation, native implementation, external engine
+behavior and acceptance distinct. `compat verify` is the source integrity gate.
+The stricter `parity --require-complete` gate additionally requires the final
+native engine and conversion acceptance; preserving SDK source does not silently
+turn that strict native qualification into a pass. No universal detection score
+or live service bypass result is inferred from code or fixture tests.
 
-- [Launch and context implementation](https://github.com/CloakHQ/CloakBrowser/blob/8a5dafd5520f003f4ec646589694f1e943ce83b1/cloakbrowser/browser.py)
-- [Profile seeds and argument defaults](https://github.com/CloakHQ/CloakBrowser/blob/8a5dafd5520f003f4ec646589694f1e943ce83b1/cloakbrowser/config.py)
-- [Human input engine](https://github.com/CloakHQ/CloakBrowser/blob/8a5dafd5520f003f4ec646589694f1e943ce83b1/cloakbrowser/human/engine.py)
-- [CDP pool/server](https://github.com/CloakHQ/CloakBrowser/blob/8a5dafd5520f003f4ec646589694f1e943ce83b1/bin/cloakserve)
-- [Artifact verification and download](https://github.com/CloakHQ/CloakBrowser/blob/8a5dafd5520f003f4ec646589694f1e943ce83b1/cloakbrowser/download.py)
-- [GeoIP behavior](https://github.com/CloakHQ/CloakBrowser/blob/8a5dafd5520f003f4ec646589694f1e943ce83b1/cloakbrowser/geoip.py)
-- [Binary license and wrapper distinction](https://github.com/CloakHQ/CloakBrowser/blob/8a5dafd5520f003f4ec646589694f1e943ce83b1/BINARY-LICENSE.md)
+## Primary implementation references
+
+- [Launch/context APIs](compat/upstream/cloakbrowser/browser.py)
+- [Python exports](compat/upstream/cloakbrowser/__init__.py)
+- [Fingerprint/configuration](compat/upstream/cloakbrowser/config.py)
+- [Human behavior](compat/upstream/cloakbrowser/human)
+- [CDP server](compat/upstream/bin/cloakserve)
+- [Account and license clients](compat/upstream/cloakbrowser/license.py)
+- [Binary resolver](compat/upstream/cloakbrowser/download.py)
+- [JavaScript SDK](compat/upstream/js/src)
+- [.NET SDK](compat/upstream/dotnet/src)
+- [Integration examples](compat/upstream/examples/integrations)

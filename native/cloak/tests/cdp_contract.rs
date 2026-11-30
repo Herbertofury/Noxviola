@@ -45,6 +45,455 @@ async fn reply(socket: &mut Socket, id: &Value, result: Value) {
 }
 
 #[tokio::test]
+async fn late_vendor_license_denial_overrides_success_and_preserves_cleanup() {
+    let root = tempfile::tempdir().unwrap();
+    let guard = noxviola_cloak::engine::LicenseGuard::create(root.path()).unwrap();
+    let status = guard.status_file().to_owned();
+    let (listener, endpoint) = listener().await;
+    let wire = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut socket = accept_async(tcp).await.unwrap();
+        let command = request(&mut socket).await;
+        assert_eq!(command["method"], "Runtime.evaluate");
+        std::fs::write(&status, "77").unwrap();
+        reply(&mut socket, &command["id"], json!({"value": true})).await;
+        let cleanup = request(&mut socket).await;
+        assert_eq!(
+            cleanup["method"], "Target.closeTarget",
+            "denied application commands must never reach the engine"
+        );
+        reply(&mut socket, &cleanup["id"], json!({"success": true})).await;
+        let _ = socket.next().await;
+    });
+    let client = CdpClient::connect(&endpoint, CdpOptions::default())
+        .await
+        .unwrap();
+    client.set_license_guard(guard);
+    assert!(matches!(
+        client.execute("Runtime.evaluate", json!({}), None).await,
+        Err(CdpError::License(_))
+    ));
+    assert!(matches!(
+        client
+            .execute("Page.navigate", json!({"url": "about:blank"}), None)
+            .await,
+        Err(CdpError::License(_))
+    ));
+    client
+        .execute("Target.closeTarget", json!({"targetId": "owned"}), None)
+        .await
+        .unwrap();
+    assert_eq!(client.pending_count(), 0);
+    client.close();
+    wire.await.unwrap();
+}
+
+#[tokio::test]
+async fn late_vendor_license_denial_is_retained_when_transport_reports_an_error() {
+    let root = tempfile::tempdir().unwrap();
+    let guard = noxviola_cloak::engine::LicenseGuard::create(root.path()).unwrap();
+    let status = guard.status_file().to_owned();
+    let (listener, endpoint) = listener().await;
+    let wire = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut socket = accept_async(tcp).await.unwrap();
+        let _ = request(&mut socket).await;
+        std::fs::write(status, "78").unwrap();
+        socket.close(None).await.unwrap();
+    });
+    let client = CdpClient::connect(&endpoint, CdpOptions::default())
+        .await
+        .unwrap();
+    client.set_license_guard(guard);
+    assert!(matches!(
+        client.execute("Runtime.evaluate", json!({}), None).await,
+        Err(CdpError::License(_))
+    ));
+    wire.await.unwrap();
+}
+
+#[tokio::test]
+async fn native_locator_files_chords_and_cancelled_waiters_release_owned_resources() {
+    use noxviola_cloak::automation::LocatorState;
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("payload.txt");
+    std::fs::write(&file, "owned fixture").unwrap();
+    let (listener, endpoint) = listener().await;
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let log = recorded.clone();
+    let (observed, mut commands) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let wire = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut socket = accept_async(tcp).await.unwrap();
+        loop {
+            let Some(Ok(Message::Text(text))) = socket.next().await else {
+                break;
+            };
+            let command: Value = serde_json::from_str(&text).unwrap();
+            log.lock().unwrap().push(command.clone());
+            let _ = observed.send(command.clone());
+            let result = match command["method"].as_str().unwrap() {
+                "Target.createTarget" => json!({"targetId": "page"}),
+                "Target.attachToTarget" => json!({"sessionId": "page-session"}),
+                "Page.getFrameTree" => json!({"frameTree": {"frame": {"id": "frame"}}}),
+                "Page.createIsolatedWorld" => json!({"executionContextId": 7}),
+                "Runtime.evaluate" if command["params"]["returnByValue"] == false => {
+                    json!({"result": {"type": "object", "subtype": "node", "objectId": "owned-file-input"}})
+                }
+                "Runtime.evaluate" => {
+                    let expression = command["params"]["expression"].as_str().unwrap();
+                    if expression.starts_with("new Promise(") {
+                        continue;
+                    }
+                    let value = if expression.contains("return {x,y}") {
+                        json!({"x":12,"y":34})
+                    } else {
+                        json!(true)
+                    };
+                    json!({"result": {"type": "object", "value": value}})
+                }
+                "DOM.setFileInputFiles" => {
+                    socket.send(Message::Text(json!({"id": command["id"], "error": {"code": -32000, "message": "fixture rejected file selection"}}).to_string().into())).await.unwrap();
+                    continue;
+                }
+                _ => json!({}),
+            };
+            reply(&mut socket, &command["id"], result).await;
+        }
+    });
+    let browser = Browser::connect(&endpoint).await.unwrap();
+    let context = browser.default_context(Default::default()).await.unwrap();
+    let page = context.new_page().await.unwrap();
+    page.press("Control+A").await.unwrap();
+    page.locator("#input").clear().await.unwrap();
+    page.locator("button").first().hover().await.unwrap();
+    page.locator("button").first().dblclick().await.unwrap();
+    page.locator("button")
+        .dispatch_event("nox-fixture", json!({"detail": 7}))
+        .await
+        .unwrap();
+    page.locator("#json-arg")
+        .evaluate(
+            "(element, argument) => argument",
+            json!({"__proto__": {"preserved": true}, "nested": {"__proto__": "data"}}),
+        )
+        .await
+        .unwrap();
+    assert!(page.press("Control+Control+A").await.is_err());
+    assert!(
+        page.locator("#file")
+            .set_input_files(std::slice::from_ref(&file))
+            .await
+            .is_err()
+    );
+    let pending = page
+        .locator(".group")
+        .filter_text("selected", false)
+        .last()
+        .locator("button")
+        .first();
+    let wait = tokio::spawn(async move {
+        pending
+            .wait_for(LocatorState::Visible, Duration::from_secs(10))
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let command = commands.recv().await.unwrap();
+            if command["method"] == "Runtime.evaluate"
+                && command["params"]["expression"]
+                    .as_str()
+                    .is_some_and(|value| value.starts_with("new Promise("))
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    wait.abort();
+    assert!(wait.await.unwrap_err().is_cancelled());
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let command = commands.recv().await.unwrap();
+            if command["method"] == "Runtime.evaluate"
+                && command["params"]["expression"]
+                    .as_str()
+                    .is_some_and(|value| {
+                        value.starts_with("globalThis[Symbol.for('noxviola.locator.waits')]")
+                    })
+            {
+                assert_eq!(command["params"]["contextId"], 7);
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    browser.version().await.unwrap();
+    {
+        let commands = recorded.lock().unwrap();
+        let keys: Vec<_> = commands
+            .iter()
+            .filter(|command| command["method"] == "Input.dispatchKeyEvent")
+            .collect();
+        assert_eq!(
+            keys.iter()
+                .map(|command| command["params"]["code"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "ControlLeft",
+                "KeyA",
+                "KeyA",
+                "ControlLeft",
+                "Backspace",
+                "Backspace"
+            ]
+        );
+        assert_eq!(
+            keys[..4]
+                .iter()
+                .map(|command| command["params"]["modifiers"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            [2, 2, 2, 0]
+        );
+        assert!(
+            !commands
+                .iter()
+                .any(|command| command["method"] == "Input.insertText"),
+            "empty fill must send a real deletion key"
+        );
+        let clicks: Vec<_> = commands
+            .iter()
+            .filter(|command| {
+                command["method"] == "Input.dispatchMouseEvent"
+                    && matches!(
+                        command["params"]["type"].as_str(),
+                        Some("mousePressed" | "mouseReleased")
+                    )
+            })
+            .collect();
+        assert_eq!(
+            clicks
+                .iter()
+                .map(|command| command["params"]["clickCount"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            [1, 1, 2, 2],
+            "double click requires two balanced clicks with increasing counts"
+        );
+        let selected = commands
+            .iter()
+            .position(|command| command["method"] == "DOM.setFileInputFiles")
+            .unwrap();
+        let released = commands
+            .iter()
+            .position(|command| command["method"] == "Runtime.releaseObject")
+            .unwrap();
+        assert!(selected < released);
+        assert_eq!(commands[released]["params"]["objectId"], "owned-file-input");
+        assert_eq!(
+            commands[selected]["params"]["files"][0],
+            file.canonicalize().unwrap().to_str().unwrap()
+        );
+        if let Some(path) = std::env::var_os("NOXVIOLA_SCRIPT_EVIDENCE") {
+            let scripts: Vec<_> = commands
+                .iter()
+                .filter_map(|command| command["params"]["expression"].as_str())
+                .collect();
+            std::fs::write(path, serde_json::to_vec(&scripts).unwrap()).unwrap();
+        }
+    }
+    assert_eq!(browser.client().pending_count(), 0);
+    page.close().await.unwrap();
+    browser.disconnect();
+    wire.await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires NOXVIOLA_TEST_BROWSER; real native locator, keyboard, file and DOM-wait acceptance"]
+async fn real_browser_locator_chains_file_inputs_shortcuts_and_state_waits() {
+    use noxviola_cloak::{
+        automation::LocatorState,
+        runtime::{self, LaunchRequest},
+    };
+    let executable =
+        std::env::var_os("NOXVIOLA_TEST_BROWSER").expect("NOXVIOLA_TEST_BROWSER required");
+    let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    let payload = root.path().join("upload.txt");
+    std::fs::write(&payload, "native upload contents").unwrap();
+    let mut launch = LaunchRequest::new(executable, root.path().join("runtime"));
+    if std::env::var_os("NOXVIOLA_TEST_NO_SANDBOX").is_some() {
+        launch.options.sandbox = false;
+    }
+    launch.options.context.viewport = Some(noxviola_cloak::config::Viewport {
+        width: 800,
+        height: 600,
+    });
+    let managed = runtime::launch(launch).await.unwrap();
+    let page = managed.context().new_page().await.unwrap();
+    page.set_content(r#"<!doctype html><html><body>
+        <label for="field">Text field</label><input id="field"><input id="date" type="date">
+        <input id="locked" disabled><input id="checkbox" type="checkbox"><input id="files" type="file" multiple>
+        <section class="group"><button>skip</button></section><section class="group"><button id="one">target one</button></section><section class="group"><button id="two">target two</button></section>
+        <div id="late" style="display:none">ready</div>
+    </body></html>"#).await.unwrap();
+    page.evaluate("window.clicks=[]; window.doubles=[]; window.pageValue=9; document.querySelector('#two').addEventListener('click', e=>clicks.push(e.detail)); document.querySelector('#two').addEventListener('dblclick', e=>doubles.push(e.isTrusted)); document.querySelector('#two').addEventListener('nox-fixture', e=>window.custom={detail:e.detail,trusted:e.isTrusted}); true").await.unwrap();
+    let groups = page.locator(".group");
+    assert_eq!(groups.count().await.unwrap(), 3);
+    assert_eq!(groups.all().await.unwrap().len(), 3);
+    assert_eq!(
+        groups
+            .filter_text("target two", true)
+            .count()
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        groups.all_text_contents().await.unwrap(),
+        ["skip", "target one", "target two"]
+    );
+    assert_eq!(
+        groups
+            .evaluate_all("(elements, amount) => elements.length + amount", json!(4))
+            .await
+            .unwrap(),
+        7
+    );
+    let button = groups
+        .filter_text("target", false)
+        .last()
+        .locator("button")
+        .first();
+    assert_eq!(
+        button.attribute("id").await.unwrap().as_deref(),
+        Some("two")
+    );
+    assert_eq!(button.inner_text().await.unwrap(), "target two");
+    assert_eq!(
+        button
+            .evaluate(
+                "(element, amount) => element.textContent + ':' + (window.pageValue + amount)",
+                json!(1)
+            )
+            .await
+            .unwrap(),
+        "target two:10"
+    );
+    let argument = json!({"__proto__": {"preserved": true}, "nested": {"__proto__": "data"}});
+    assert_eq!(
+        button
+            .evaluate("(element, argument) => argument", argument.clone())
+            .await
+            .unwrap(),
+        argument
+    );
+    let bounds = button.bounding_box().await.unwrap().unwrap();
+    assert!(bounds.width > 0.0 && bounds.height > 0.0);
+    button.scroll_into_view().await.unwrap();
+    button.hover().await.unwrap();
+    button.dblclick().await.unwrap();
+    assert_eq!(page.evaluate("window.clicks").await.unwrap(), json!([1, 2]));
+    assert_eq!(
+        page.evaluate("window.doubles").await.unwrap(),
+        json!([true])
+    );
+    button
+        .dispatch_event("nox-fixture", json!({"detail": {"value": 7}}))
+        .await
+        .unwrap();
+    assert_eq!(
+        page.evaluate("window.custom").await.unwrap(),
+        json!({"detail":{"value":7},"trusted":false})
+    );
+    button.select_text().await.unwrap();
+    assert_eq!(
+        page.evaluate("getSelection().toString()").await.unwrap(),
+        "target two"
+    );
+    assert!(button.is_visible().await.unwrap());
+    assert!(button.is_enabled().await.unwrap());
+    assert!(page.locator("#locked").is_disabled().await.unwrap());
+    assert!(!page.locator("#checkbox").is_editable().await.unwrap());
+    let field = page.locator("#field");
+    assert!(field.is_editable().await.unwrap());
+    page.locator("label").fill("label resolved").await.unwrap();
+    assert_eq!(field.input_value().await.unwrap(), "label resolved");
+    field.press("ControlOrMeta+A").await.unwrap();
+    page.insert_text("replaced").await.unwrap();
+    assert_eq!(field.input_value().await.unwrap(), "replaced");
+    field.clear().await.unwrap();
+    assert_eq!(field.input_value().await.unwrap(), "");
+    field.focus().await.unwrap();
+    assert_eq!(
+        page.evaluate("document.activeElement.id").await.unwrap(),
+        "field"
+    );
+    assert!(
+        page.locator("#locked").press("A").await.is_err(),
+        "disabled controls must not send keys into the previously focused input"
+    );
+    assert_eq!(field.input_value().await.unwrap(), "");
+    field.blur().await.unwrap();
+    assert_ne!(
+        page.evaluate("document.activeElement.id").await.unwrap(),
+        "field"
+    );
+    page.locator("#date").fill("2026-11-29").await.unwrap();
+    assert_eq!(
+        page.locator("#date").input_value().await.unwrap(),
+        "2026-11-29"
+    );
+    page.locator("#checkbox").set_checked(true).await.unwrap();
+    assert!(page.locator("#checkbox").is_checked().await.unwrap());
+    let files = page.locator("#files");
+    files
+        .set_input_files(std::slice::from_ref(&payload))
+        .await
+        .unwrap();
+    assert_eq!(
+        files
+            .evaluate("element => element.files[0].text()", Value::Null)
+            .await
+            .unwrap(),
+        "native upload contents"
+    );
+    files.set_input_files(&[]).await.unwrap();
+    assert_eq!(
+        files
+            .evaluate("element => element.files.length", Value::Null)
+            .await
+            .unwrap(),
+        0
+    );
+    let late = page.locator("#late");
+    assert!(late.is_hidden().await.unwrap());
+    let (waiting, changed) = tokio::join!(
+        late.wait_for(LocatorState::Visible, Duration::from_secs(3)),
+        page.evaluate("document.querySelector('#late').style.display='block'; true")
+    );
+    waiting.unwrap();
+    changed.unwrap();
+    let (waiting, changed) = tokio::join!(
+        late.wait_for(LocatorState::Detached, Duration::from_secs(3)),
+        page.evaluate("document.querySelector('#late').remove(); true")
+    );
+    waiting.unwrap();
+    changed.unwrap();
+    assert!(late.is_hidden().await.unwrap());
+    assert!(
+        groups
+            .wait_for(LocatorState::Visible, Duration::from_secs(1))
+            .await
+            .is_err(),
+        "strict locator waits must reject ambiguous matches"
+    );
+    assert!(page.input_status().await.held_keys.is_empty());
+    page.close().await.unwrap();
+    managed.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn concurrent_replies_route_by_id_and_preserve_session() {
     let (listener, endpoint) = listener().await;
     let server = tokio::spawn(async move {

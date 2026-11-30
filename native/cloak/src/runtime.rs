@@ -5,6 +5,7 @@
 use crate::{
     automation::{self, Browser, Context},
     config::{LaunchOptions, PreparedLaunch},
+    engine::{self, LicenseDenial, LicenseGuard},
     profile::ProfileLease,
     proxy::ProxyBridge,
 };
@@ -104,6 +105,10 @@ pub enum RuntimeError {
     Automation(#[from] automation::AutomationError),
     #[error(transparent)]
     GeoIp(#[from] crate::geoip::GeoIpError),
+    #[error(transparent)]
+    Engine(#[from] engine::EngineError),
+    #[error(transparent)]
+    License(#[from] LicenseDenial),
     #[error("selected backend does not implement required engine capabilities: {0}")]
     UnsupportedCapabilities(String),
     #[error("invalid launch request: {0}")]
@@ -164,6 +169,18 @@ pub struct LaunchReceipt {
     pub source_patch_parity_verified: bool,
     pub pure_rust_rendering_engine: bool,
     pub download_directory: Option<PathBuf>,
+    pub engine_compatibility: engine::EngineReceipt,
+    pub proxy_transport: ProxyTransport,
+}
+
+/// The Cloak transport preserves native UDP and proxy features. Stock Chromium
+/// uses the Rust TCP gateway because it lacks Cloak's native authentication path.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyTransport {
+    None,
+    NativeEngine,
+    RustBridge,
 }
 
 /// Process shutdown evidence, not a claim that every website has flushed data.
@@ -195,6 +212,7 @@ struct ProcessResources {
     lease: Option<ProfileLease>,
     temporary: Option<tempfile::TempDir>,
     proxy: Option<ProxyBridge>,
+    license_guard: Option<LicenseGuard>,
 }
 
 // A failed verification cannot make a possibly live profile reusable. The
@@ -244,6 +262,7 @@ impl ProcessResources {
     }
     fn release(mut self) -> Result<bool, RuntimeError> {
         self.proxy.take();
+        self.license_guard.take();
         self.lease.take();
         if let Some(temporary) = self.temporary.take() {
             temporary.close()?;
@@ -255,6 +274,7 @@ impl ProcessResources {
 impl Drop for ProcessResources {
     fn drop(&mut self) {
         self.proxy.take();
+        self.license_guard.take();
         self.lease.take();
         self.temporary.take();
     }
@@ -267,6 +287,7 @@ pub struct ManagedBrowser {
     shutdown: Option<oneshot::Sender<()>>,
     worker: Option<JoinHandle<Result<ShutdownReceipt, RuntimeError>>>,
     shutdown_budget: Duration,
+    license_guard: Option<LicenseGuard>,
 }
 
 impl ManagedBrowser {
@@ -279,8 +300,19 @@ impl ManagedBrowser {
     pub fn receipt(&self) -> &LaunchReceipt {
         &self.receipt
     }
+    pub fn license_denial(&self) -> Option<LicenseDenial> {
+        self.license_guard.as_ref().and_then(LicenseGuard::denial)
+    }
     pub async fn close(self) -> Result<(), RuntimeError> {
+        let guard = self.license_guard.clone();
         let receipt = self.close_with_report().await?;
+        if let Some(guard) = guard
+            && let Some(denial) = guard
+                .denial()
+                .or_else(|| receipt.exit_code.and_then(LicenseDenial::from_exit_code))
+        {
+            return Err(denial.into());
+        }
         if receipt.forced {
             return Err(RuntimeError::Shutdown(
                 "process required force termination; profile flush is unverified".into(),
@@ -400,7 +432,7 @@ pub async fn launch(mut request: LaunchRequest) -> Result<ManagedBrowser, Runtim
     let profile_path = request.profile.clone();
     let needs_seed = request.options.needs_persistent_seed();
     let explicit_seed = request.options.fingerprint_seed;
-    let (mut resources, seed) = tokio::task::spawn_blocking(move || {
+    let (resources, seed) = tokio::task::spawn_blocking(move || {
         let temporary = if profile_path.is_none() {
             Some(
                 tempfile::Builder::new()
@@ -420,6 +452,7 @@ pub async fn launch(mut request: LaunchRequest) -> Result<ManagedBrowser, Runtim
                 lease: Some(lease),
                 temporary,
                 proxy: None,
+                license_guard: None,
             },
             seed,
         ))
@@ -433,11 +466,10 @@ pub async fn launch(mut request: LaunchRequest) -> Result<ManagedBrowser, Runtim
 
     let (needs_exit_ip, needs_database) = geoip_requirements(&request.options);
     let geo = if needs_exit_ip {
-        let geoip_options = crate::geoip::GeoIpOptions::default();
         let ip = tokio::select! {
             biased;
             _ = cancellation_requested(&mut cancellation) => return Err(RuntimeError::Cancelled),
-            result = crate::geoip::resolve_exit_ip(request.options.proxy.as_ref(), &geoip_options) => result?,
+            result = crate::geoip::resolve_proxy_exit_ip(request.options.proxy.as_ref()) => result?,
         };
         if needs_database {
             let path = request.geoip_database.clone().ok_or(RuntimeError::Invalid(
@@ -460,7 +492,34 @@ pub async fn launch(mut request: LaunchRequest) -> Result<ManagedBrowser, Runtim
     let prepared = request.options.prepare(seed, geo.as_ref())?;
     validate_backend(request.engine, &prepared)?;
     let profile = resources.lease().path().to_owned();
-    resources.proxy = if let Some(proxy) = &prepared.proxy {
+    let engine_options = request.options.engine_options.clone();
+    let engine_executable = executable.clone();
+    let engine_profile = profile.clone();
+    let engine_root = request.runtime_root.clone();
+    let cloak = request.engine == EngineKind::CloakChromium;
+    // The blocking setup may write a Widevine hint. Move the lease into that
+    // task so a cancelled launch cannot release the profile while it writes.
+    let (mut resources, engine) = tokio::task::spawn_blocking(move || {
+        let engine = engine::prepare(
+            &engine_options,
+            &engine_executable,
+            &engine_profile,
+            &engine_root,
+            cloak,
+        )?;
+        Ok::<_, engine::EngineError>((resources, engine))
+    })
+    .await
+    .map_err(|_| RuntimeError::Worker)??;
+    let license_guard = engine.guard.clone();
+    resources.license_guard = license_guard.clone();
+    let native_proxy = prepared
+        .proxy
+        .as_ref()
+        .filter(|_| cloak)
+        .map(engine::native_proxy_argument)
+        .transpose()?;
+    resources.proxy = if let Some(proxy) = prepared.proxy.as_ref().filter(|_| !cloak) {
         Some(tokio::select! {
             biased;
             _ = cancellation_requested(&mut cancellation) => return Err(RuntimeError::Cancelled),
@@ -470,6 +529,7 @@ pub async fn launch(mut request: LaunchRequest) -> Result<ManagedBrowser, Runtim
         None
     };
     let mut command = Command::new(&executable);
+    engine.apply(&mut command);
     command.args(engine_args(request.engine, &prepared));
     command.arg(format!("--user-data-dir={}", profile.display()));
     command.args([
@@ -483,6 +543,9 @@ pub async fn launch(mut request: LaunchRequest) -> Result<ManagedBrowser, Runtim
     }
     if let Some(proxy) = &resources.proxy {
         command.arg(format!("--proxy-server={}", proxy.endpoint()));
+    }
+    if let Some(argument) = native_proxy {
+        command.arg(argument);
     }
     if let Some(proxy) = &prepared.proxy
         && !proxy.bypass.is_empty()
@@ -540,8 +603,17 @@ pub async fn launch(mut request: LaunchRequest) -> Result<ManagedBrowser, Runtim
     let mut connected = None;
     let initialization = async {
         let endpoint = ready_rx.await.map_err(|_| RuntimeError::Worker)??;
-        let context_options = context_options(&prepared).await?;
+        let mut context_options = context_options(&prepared).await?;
+        if cloak {
+            // Cloak applies these in its native fingerprint path; CDP overrides
+            // would replace that engine behavior.
+            context_options.locale = None;
+            context_options.timezone = None;
+        }
         let browser = Browser::connect(&endpoint).await?;
+        if let Some(guard) = &license_guard {
+            browser.client().set_license_guard(guard.clone());
+        }
         connected = Some(browser.clone());
         let context = browser.default_context(context_options).await?;
         let download_directory = match prepared.context.accept_downloads {
@@ -582,7 +654,16 @@ pub async fn launch(mut request: LaunchRequest) -> Result<ManagedBrowser, Runtim
             }
             let _ = shutdown_tx.send(());
             return Err(match await_shutdown(worker, shutdown_budget, pid).await {
-                Ok(_) => launch_error,
+                Ok(receipt) => license_guard
+                    .as_ref()
+                    .and_then(LicenseGuard::denial)
+                    .or_else(|| {
+                        cloak
+                            .then_some(receipt.exit_code)
+                            .flatten()
+                            .and_then(LicenseDenial::from_exit_code)
+                    })
+                    .map_or(launch_error, RuntimeError::License),
                 Err(cleanup_error) => RuntimeError::LaunchCleanup {
                     launch_error: Box::new(launch_error),
                     cleanup_error: Box::new(cleanup_error),
@@ -602,6 +683,12 @@ pub async fn launch(mut request: LaunchRequest) -> Result<ManagedBrowser, Runtim
         source_patch_parity_verified: false,
         pure_rust_rendering_engine: false,
         download_directory,
+        engine_compatibility: engine.receipt,
+        proxy_transport: match (prepared.proxy.is_some(), cloak) {
+            (false, _) => ProxyTransport::None,
+            (true, true) => ProxyTransport::NativeEngine,
+            (true, false) => ProxyTransport::RustBridge,
+        },
     };
     Ok(ManagedBrowser {
         browser,
@@ -610,7 +697,71 @@ pub async fn launch(mut request: LaunchRequest) -> Result<ManagedBrowser, Runtim
         shutdown: Some(shutdown_tx),
         worker: Some(worker),
         shutdown_budget,
+        license_guard,
     })
+}
+
+/// Run an explicit foreground compatibility command in an owned process scope.
+/// Stdio is supplied by the caller. Ctrl-C and dropped callers request cleanup;
+/// the supervisor remains alive until bounded group/job verification completes.
+pub async fn run_compat_command(command: Command) -> Result<ExitStatus, RuntimeError> {
+    let child = OwnedChild::spawn(command)?;
+    let process_id = child.id();
+    let (cancel, mut cancelled) = oneshot::channel();
+    let mut worker = tokio::spawn(async move {
+        let mut active = ActiveProcess {
+            child: Some(child),
+            resources: Some(ProcessResources {
+                lease: None,
+                temporary: None,
+                proxy: None,
+                license_guard: None,
+            }),
+        };
+        let child = active.child.as_mut().expect("compatibility process owned");
+        let interrupted = tokio::select! {
+            _ = &mut cancelled => true,
+            _ = child.observe_exit() => false,
+        };
+        if interrupted {
+            let _ = child.interrupt();
+        }
+        let timeout = Duration::from_secs(5);
+        let graceful_deadline = tokio::time::Instant::now() + timeout;
+        let observed = matches!(
+            tokio::time::timeout_at(
+                graceful_deadline,
+                child.observe_group_exit(graceful_deadline)
+            )
+            .await,
+            Ok(Ok(()))
+        );
+        let cleanup_deadline = tokio::time::Instant::now() + timeout;
+        match tokio::time::timeout_at(
+            cleanup_deadline,
+            child.stop_and_verify(observed, cleanup_deadline),
+        )
+        .await
+        {
+            Ok(Ok((status, _))) => {
+                active.child.take();
+                active.resources.take();
+                Ok(status)
+            }
+            _ => Err(RuntimeError::ShutdownUnverified {
+                process_id,
+                reason: "compatibility command process scope could not be verified",
+            }),
+        }
+    });
+    let interrupted = tokio::select! {
+        result = &mut worker => return result.map_err(|_| RuntimeError::Worker)?,
+        signal = tokio::signal::ctrl_c() => signal,
+    };
+    let _ = cancel.send(());
+    let result = worker.await.map_err(|_| RuntimeError::Worker)??;
+    interrupted?;
+    Ok(result)
 }
 
 fn validate_backend(kind: EngineKind, prepared: &PreparedLaunch) -> Result<(), RuntimeError> {
@@ -671,7 +822,9 @@ fn geoip_requirements(options: &LaunchOptions) -> (bool, bool) {
     let needs_database = options.geoip && !(explicit_timezone && explicit_locale);
     let needs_exit = needs_database
         || (options.proxy.is_some()
-            && (options.geoip || raw(&["--fingerprint-webrtc-ip"]) == Some("auto")));
+            && (options.geoip
+                || raw(&["--fingerprint-webrtc-ip"]).or(options.fingerprint.webrtc_ip.as_deref())
+                    == Some("auto")));
     (needs_exit, needs_database)
 }
 
@@ -700,6 +853,11 @@ async fn context_options(
         locale: prepared.locale.clone(),
         timezone: prepared.timezone.clone(),
         color_scheme: config.color_scheme.clone(),
+        screen: config.screen.clone(),
+        contrast: config.contrast.clone(),
+        bypass_csp: config.bypass_csp,
+        block_service_workers: config.service_workers.as_deref() == Some("block"),
+        http_credentials: config.http_credentials.clone(),
         geolocation: config
             .geolocation
             .as_ref()
@@ -793,24 +951,31 @@ async fn child_actor(
         }
     }
     // Graceful close gives cookies and storage a chance to flush even on Drop.
-    if !early_exit && let Some(endpoint) = endpoint_for_close {
-        let close = async {
-            let browser = Browser::connect_with_options(
-                &endpoint,
-                crate::cdp::CdpOptions {
-                    connect_timeout: shutdown_timeout,
-                    command_timeout: shutdown_timeout,
-                    ..Default::default()
-                },
-            )
-            .await?;
-            let result = browser.close().await;
-            browser.disconnect();
-            result
-        };
-        let _ = tokio::time::timeout(shutdown_timeout, close).await;
+    if let Some(endpoint) = endpoint_for_close {
+        if !early_exit {
+            let close = async {
+                let browser = Browser::connect_with_options(
+                    &endpoint,
+                    crate::cdp::CdpOptions {
+                        connect_timeout: shutdown_timeout,
+                        command_timeout: shutdown_timeout,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+                let result = browser.close().await;
+                browser.disconnect();
+                result
+            };
+            let _ = tokio::time::timeout(shutdown_timeout, close).await;
+        }
+        let graceful_deadline = tokio::time::Instant::now() + shutdown_timeout;
         early_exit = matches!(
-            tokio::time::timeout(shutdown_timeout, child.observe_exit()).await,
+            tokio::time::timeout_at(
+                graceful_deadline,
+                child.observe_group_exit(graceful_deadline)
+            )
+            .await,
             Ok(Ok(()))
         );
     }

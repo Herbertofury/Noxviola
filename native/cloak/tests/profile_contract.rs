@@ -697,6 +697,59 @@ fn persistent_seed_is_stable_across_lease_close_and_restart() {
     assert!(reopened.path().join(PROFILE_LOCK_FILE).exists());
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_verbatim_and_standard_roots_share_one_profile_identity_and_lock() {
+    use std::{
+        ffi::OsString,
+        path::{Component, Prefix},
+    };
+    let (_directory, root) = owned_root();
+    let mut components = root.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        panic!("Windows canonical root must have a volume prefix: {root:?}");
+    };
+    let mut standard = match prefix.kind() {
+        Prefix::VerbatimDisk(drive) => PathBuf::from(format!("{}:", char::from(drive))),
+        Prefix::VerbatimUNC(server, share) => {
+            let mut prefix = OsString::from(r"\\");
+            prefix.push(server);
+            prefix.push(r"\");
+            prefix.push(share);
+            PathBuf::from(prefix)
+        }
+        kind => panic!("expected a canonical disk or UNC root, got {kind:?}"),
+    };
+    for component in components {
+        standard.push(component.as_os_str());
+    }
+    assert!(standard.is_absolute());
+    assert_eq!(standard.canonicalize().unwrap(), root);
+    let lease = ProfileLease::under_root(root.join("profiles"), "shared").unwrap();
+    let stored = lease.seed(None, true).unwrap();
+    let data = lease.subdirectory("engine-data").unwrap();
+    fs::write(data.join("session"), b"preserved").unwrap();
+    let legacy_lock = lease.lock_compatibility_file("session.lock").unwrap();
+    assert!(matches!(
+        ProfileLease::under_root(standard.join("profiles"), "shared"),
+        Err(ProfileError::Busy(_))
+    ));
+    drop(legacy_lock);
+    drop(lease);
+    let reopened = ProfileLease::under_root(standard.join("profiles"), "shared").unwrap();
+    assert_eq!(reopened.seed(None, true).unwrap(), stored);
+    assert_eq!(
+        fs::read(
+            reopened
+                .subdirectory("engine-data")
+                .unwrap()
+                .join("session")
+        )
+        .unwrap(),
+        b"preserved"
+    );
+}
+
 #[test]
 fn explicit_seed_and_disabled_fingerprints_preserve_profile_bytes() {
     let (_directory, root) = owned_root();

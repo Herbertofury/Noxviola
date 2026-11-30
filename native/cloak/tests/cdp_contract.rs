@@ -186,6 +186,7 @@ async fn native_locator_files_chords_and_cancelled_waiters_release_owned_resourc
             .await
             .is_err()
     );
+    page.locator("#file").set_input_files(&[]).await.unwrap();
     let pending = page
         .locator(".group")
         .filter_text("selected", false)
@@ -233,6 +234,16 @@ async fn native_locator_files_chords_and_cancelled_waiters_release_owned_resourc
     browser.version().await.unwrap();
     {
         let commands = recorded.lock().unwrap();
+        assert!(
+            commands
+                .iter()
+                .filter(|command| command["method"] == "Target.createTarget")
+                .all(|command| command["params"]["background"] == false),
+            "public pages must be foreground targets so Chromium can acknowledge compositor-dependent input"
+        );
+        assert!(commands.iter().any(|command| command["method"]
+            == "Emulation.setFocusEmulationEnabled"
+            && command["params"]["enabled"] == true));
         let keys: Vec<_> = commands
             .iter()
             .filter(|command| command["method"] == "Input.dispatchKeyEvent")
@@ -295,6 +306,24 @@ async fn native_locator_files_chords_and_cancelled_waiters_release_owned_resourc
             commands[selected]["params"]["files"][0],
             file.canonicalize().unwrap().to_str().unwrap()
         );
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|command| command["method"] == "DOM.setFileInputFiles")
+                .count(),
+            1,
+            "empty selection must use the browser DOM operation because Chromium can ignore an empty native path list"
+        );
+        assert!(commands.iter().any(|command| {
+            command["method"] == "Runtime.evaluate"
+                && command["params"]["expression"]
+                    .as_str()
+                    .is_some_and(|expression| {
+                        expression.contains("element.files = new DataTransfer().files")
+                            && expression.contains("new Event('input'")
+                            && expression.contains("new Event('change'")
+                    })
+        }));
         if let Some(path) = std::env::var_os("NOXVIOLA_SCRIPT_EVIDENCE") {
             let scripts: Vec<_> = commands
                 .iter()
@@ -458,6 +487,7 @@ async fn real_browser_locator_chains_file_inputs_shortcuts_and_state_waits() {
             .unwrap(),
         "native upload contents"
     );
+    page.evaluate("window.fileChanges=[]; for(const type of ['input','change']) document.querySelector('#files').addEventListener(type,event=>fileChanges.push([event.type,event.target.files.length]));").await.unwrap();
     files.set_input_files(&[]).await.unwrap();
     assert_eq!(
         files
@@ -465,6 +495,10 @@ async fn real_browser_locator_chains_file_inputs_shortcuts_and_state_waits() {
             .await
             .unwrap(),
         0
+    );
+    assert_eq!(
+        page.evaluate("window.fileChanges").await.unwrap(),
+        json!([["input", 0], ["change", 0]])
     );
     let late = page.locator("#late");
     assert!(late.is_hidden().await.unwrap());

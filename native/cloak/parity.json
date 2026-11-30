@@ -8,7 +8,7 @@
   "pure_rust_browser_engine_verified": false,
   "validation": {
     "local_platform": "linux-x86_64",
-    "local_tests_passed": 209,
+    "local_tests_passed": 217,
     "local_tests_failed": 0,
     "explicit_browser_tests_pending": 11,
     "foundation_tests_passed": 70,
@@ -21,7 +21,7 @@
     "evidence_report": "VALIDATION.md",
     "real_browser_acceptance": "pending",
     "native_rendered_acceptance": "pending",
-    "hosted_platform_matrix": "running follow-up qualification after macOS FIFO, Windows no-replace, and Chrome group-drain fixes",
+    "hosted_platform_matrix": "follow-up qualification for platform paths, compositor input, file selection and remote close ownership",
     "release_gate": "parity --require-complete exits 3",
     "published_pull_request": "https://github.com/Herbertofury/Noxviola/pull/19",
     "approved_tree": "fcaee64a7884b732dd232a8ec8241c49aebffdc7",
@@ -30,17 +30,55 @@
     "retained_javascript": {
       "tests_passed": 556,
       "browser_cases_explicitly_skipped": 73,
-      "build": "passed"
+      "build": "passed",
+      "hosted_build": "passed",
+      "hosted_tests_passed": 556,
+      "hosted_tests_failed": 0,
+      "hosted_browser_cases_skipped": 73,
+      "hosted_job": 141548667319
     },
     "retained_python": {
       "local_tests_passed": 775,
       "deselected": 128,
       "hosted_dns_cases_enabled": 4,
-      "slow_or_browser_cases_deselected": 124
+      "slow_or_browser_cases_deselected": 124,
+      "hosted_tests_passed": 779,
+      "hosted_tests_failed": 0,
+      "hosted_deselected": 124,
+      "hosted_dns_cases_passed": 4,
+      "hosted_job": 141548667643
     },
     "indexeddb_payload_model": {
       "tests_passed": 6,
-      "dependency": "fake-indexeddb 6.2.4"
+      "dependency": "fake-indexeddb 6.2.4",
+      "hosted_tests_passed": 6,
+      "hosted_tests_failed": 0
+    },
+    "retained_dotnet": {
+      "hosted_build": "passed",
+      "hosted_tests_passed": 523,
+      "hosted_tests_failed": 0,
+      "hosted_browser_cases_skipped": 59,
+      "hosted_job": 141548667566
+    },
+    "retained_sdk_hosted_run": {
+      "id": 46327204151,
+      "commit": "56781199ef99f73a11a623047253c10b8a34114c",
+      "url": "https://github.com/Herbertofury/Noxviola/actions/runs/46327204151"
+    },
+    "hosted_foundation": {
+      "run_id": 46327204026,
+      "commit": "56781199ef99f73a11a623047253c10b8a34114c",
+      "ubuntu": {
+        "tests_passed": 70,
+        "tests_failed": 0,
+        "job_id": 141548648729
+      },
+      "windows": {
+        "tests_passed": 70,
+        "tests_failed": 0,
+        "job_id": 141548648514
+      }
     }
   },
   "areas": [

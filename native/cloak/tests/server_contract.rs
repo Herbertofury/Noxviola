@@ -322,8 +322,13 @@ mod process_lifecycle {
         routing::get,
     };
     use noxviola_cloak::{runtime::ProcessEvent, server::ServerError};
+    use serde_json::json;
     use std::{os::unix::fs::PermissionsExt, path::Path};
-    use tokio::{net::TcpListener, sync::broadcast, task::JoinHandle};
+    use tokio::{
+        net::TcpListener,
+        sync::{broadcast, mpsc, watch},
+        task::JoinHandle,
+    };
 
     fn fixture_options(
         root: &Path,
@@ -364,6 +369,19 @@ mod process_lifecycle {
     // deliberately stays alive. This verifies that CDP acknowledgement alone
     // cannot become a successful process-cleanup receipt.
     async fn mock_engine() -> (String, JoinHandle<()>) {
+        let (endpoint, worker, _, _) = mock_engine_with_commands().await;
+        (endpoint, worker)
+    }
+
+    async fn mock_engine_with_commands() -> (
+        String,
+        JoinHandle<()>,
+        mpsc::UnboundedReceiver<Value>,
+        watch::Sender<bool>,
+    ) {
+        let (observed, commands) = mpsc::unbounded_channel();
+        let (release, _) = watch::channel(false);
+        let release_handler = release.clone();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!(
             "ws://{}/devtools/browser/fixture",
@@ -384,17 +402,32 @@ mod process_lifecycle {
             )
             .route(
                 "/devtools/browser/fixture",
-                get(|upgrade: WebSocketUpgrade| async move {
+                get(move |upgrade: WebSocketUpgrade| {
+                    let observed = observed.clone();
+                    let mut release = release_handler.subscribe();
+                    async move {
                     upgrade.on_upgrade(|mut socket| async move {
                         while let Some(Ok(message)) = socket.recv().await {
                             if let Message::Text(text) = message {
                                 let request: Value = serde_json::from_str(&text).unwrap();
+                                let _ = observed.send(request.clone());
                                 assert!(matches!(
                                     request["method"].as_str(),
-                                    Some("Browser.getVersion" | "Browser.close")
+                                    Some("Browser.getVersion" | "Browser.close" | "Target.setAutoAttach" | "Target.getTargetInfo")
                                 ));
-                                let response =
-                                    serde_json::json!({"id": request["id"], "result": {}});
+                                if request["params"]["fixtureHold"] == true { continue; }
+                                if request["params"]["fixtureRejectAfterRelease"] == true {
+                                    while !*release.borrow_and_update() {
+                                        if release.changed().await.is_err() { return; }
+                                    }
+                                }
+                                let response = if request["params"]["fixtureReject"] == true || request["params"]["fixtureRejectAfterRelease"] == true {
+                                    json!({"id": request["id"], "error": {"code": -32602, "message": "fixture rejected close"}})
+                                } else if request["method"] == "Target.getTargetInfo" {
+                                    json!({"id": request["id"], "result": {"targetInfo": {"targetId": "browser", "type": "browser"}}})
+                                } else {
+                                    json!({"id": request["id"], "result": {}})
+                                };
                                 if socket
                                     .send(Message::Text(response.to_string().into()))
                                     .await
@@ -406,11 +439,523 @@ mod process_lifecycle {
                                 break;
                             }
                         }
-                    })
+                    }) }
                 }),
             );
         let worker = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        (endpoint, worker)
+        (endpoint, worker, commands, release)
+    }
+
+    #[tokio::test]
+    async fn remote_close_reserves_reuse_until_reaped_and_rejected_close_restores_availability() {
+        for bridge in [false, true] {
+            let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+            let (endpoint, engine) = mock_engine().await;
+            let (mut options, mut events) = fixture_options(root.path(), Some(&endpoint));
+            if bridge {
+                options
+                    .launch
+                    .options
+                    .context
+                    .extra_http_headers
+                    .insert("X-Fixture".into(), "defaults-active".into());
+            }
+            let server = ServerHandle::start(options).await.unwrap();
+            let origin = format!("http://{}", server.address());
+            let url = format!("{origin}/json/version?seed=one");
+            let version: Value = client()
+                .get(&url)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let profile = spawned(&mut events).await;
+            let remote = noxviola_cloak::cdp::CdpClient::connect(
+                version["webSocketDebuggerUrl"].as_str().unwrap(),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+            assert!(
+                remote
+                    .execute("Browser.close", json!({"fixtureReject":true}), None)
+                    .await
+                    .is_err()
+            );
+            client()
+                .get(&url)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            let status: Value = client()
+                .get(format!("{origin}/profiles"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(
+                status["report"]["launched"], 1,
+                "native rejection must release the closing reservation"
+            );
+            assert_eq!(status["report"]["closed"], 0);
+            assert!(profile.exists());
+
+            // The fixture replies without closing either backend WebSocket or
+            // its real child. The relay must flush the acknowledgement, reserve
+            // the old process, and own teardown even while the client remains.
+            remote
+                .execute("Browser.close", json!({}), None)
+                .await
+                .unwrap();
+            client()
+                .get(&url)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            let status: Value = client()
+                .get(format!("{origin}/profiles"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(
+                status["report"]["launched"], 2,
+                "discovery reused an acknowledged-closing process (bridge={bridge})"
+            );
+            assert_eq!(status["report"]["closed"], 1);
+            assert!(
+                matches!(
+                    events.try_recv(),
+                    Ok(ProcessEvent::Stopped {
+                        termination_verified: true,
+                        temporary_profile_removed: true,
+                        ..
+                    })
+                ),
+                "replacement must follow verified cleanup"
+            );
+            let replacement = spawned(&mut events).await;
+            assert!(!profile.exists());
+            assert_ne!(profile, replacement);
+            remote.close();
+            let report = server.shutdown().await.unwrap();
+            assert_eq!(report.launched, 2);
+            assert_eq!(report.closed, 2);
+            assert_eq!(report.cleanup_failures, 0);
+            engine.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnect_during_remote_close_keeps_independent_cleanup_ownership() {
+        for bridge in [false, true] {
+            let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+            let (endpoint, engine, mut commands, _) = mock_engine_with_commands().await;
+            let (mut options, mut events) = fixture_options(root.path(), Some(&endpoint));
+            if bridge {
+                options
+                    .launch
+                    .options
+                    .context
+                    .extra_http_headers
+                    .insert("X-Fixture".into(), "defaults-active".into());
+            }
+            let server = ServerHandle::start(options).await.unwrap();
+            let origin = format!("http://{}", server.address());
+            let url = format!("{origin}/json/version?seed=one");
+            let version: Value = client()
+                .get(&url)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let profile = spawned(&mut events).await;
+            let remote = noxviola_cloak::cdp::CdpClient::connect(
+                version["webSocketDebuggerUrl"].as_str().unwrap(),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+            let closing = remote.clone();
+            let pending = tokio::spawn(async move {
+                closing
+                    .execute("Browser.close", json!({"fixtureHold":true}), None)
+                    .await
+            });
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while let Some(command) = commands.recv().await {
+                    if command["params"]["fixtureHold"] == true {
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            pending.abort();
+            assert!(pending.await.unwrap_err().is_cancelled());
+            remote.close();
+            client()
+                .get(&url)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            let status: Value = client()
+                .get(format!("{origin}/profiles"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(
+                status["report"]["launched"], 2,
+                "lost client must not strand a closing reservation (bridge={bridge})"
+            );
+            assert_eq!(status["report"]["closed"], 1);
+            assert!(matches!(
+                events.try_recv(),
+                Ok(ProcessEvent::Stopped {
+                    termination_verified: true,
+                    temporary_profile_removed: true,
+                    ..
+                })
+            ));
+            let replacement = spawned(&mut events).await;
+            assert!(!profile.exists());
+            assert_ne!(profile, replacement);
+            let report = server.shutdown().await.unwrap();
+            assert_eq!(report.closed, 2);
+            assert_eq!(report.cleanup_failures, 0);
+            engine.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_teardown_takes_over_an_unacknowledged_remote_close() {
+        for bridge in [false, true] {
+            for shutdown in [false, true] {
+                let root =
+                    tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+                let (endpoint, engine, mut commands, _) = mock_engine_with_commands().await;
+                let (mut options, mut events) = fixture_options(root.path(), Some(&endpoint));
+                if bridge {
+                    options
+                        .launch
+                        .options
+                        .context
+                        .extra_http_headers
+                        .insert("X-Fixture".into(), "defaults-active".into());
+                }
+                let server = ServerHandle::start(options).await.unwrap();
+                let origin = format!("http://{}", server.address());
+                let version: Value = client()
+                    .get(format!("{origin}/json/version?seed=one"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                let profile = spawned(&mut events).await;
+                let remote = noxviola_cloak::cdp::CdpClient::connect(
+                    version["webSocketDebuggerUrl"].as_str().unwrap(),
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+                let closing = remote.clone();
+                let pending = tokio::spawn(async move {
+                    closing
+                        .execute("Browser.close", json!({"fixtureHold":true}), None)
+                        .await
+                });
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    while let Some(command) = commands.recv().await {
+                        if command["params"]["fixtureHold"] == true {
+                            return;
+                        }
+                    }
+                    panic!("fixture disappeared before accepting close");
+                })
+                .await
+                .unwrap();
+                if !shutdown {
+                    let response: Value = client()
+                        .post(format!("{origin}/profiles/one/close"))
+                        .send()
+                        .await
+                        .unwrap()
+                        .error_for_status()
+                        .unwrap()
+                        .json()
+                        .await
+                        .unwrap();
+                    assert_eq!(response["terminated"], true);
+                    assert_eq!(response["receipt"]["termination_verified"], true);
+                }
+                let report = tokio::time::timeout(Duration::from_secs(3), server.shutdown())
+                    .await
+                    .expect("shutdown waited for the unacknowledged remote command")
+                    .unwrap();
+                assert_eq!(report.closed, 1, "teardown must have one cleanup owner");
+                assert_eq!(report.cleanup_failures, 0);
+                assert!(matches!(
+                    events.try_recv(),
+                    Ok(ProcessEvent::Stopped {
+                        termination_verified: true,
+                        temporary_profile_removed: true,
+                        ..
+                    })
+                ));
+                assert!(!profile.exists());
+                assert!(
+                    tokio::time::timeout(Duration::from_secs(3), pending)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .is_err()
+                );
+                remote.close();
+                engine.abort();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn one_remote_rejection_cannot_release_another_connections_successful_close() {
+        for bridge in [false, true] {
+            let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+            let (endpoint, engine, mut commands, release) = mock_engine_with_commands().await;
+            let (mut options, mut events) = fixture_options(root.path(), Some(&endpoint));
+            if bridge {
+                options
+                    .launch
+                    .options
+                    .context
+                    .extra_http_headers
+                    .insert("X-Fixture".into(), "defaults-active".into());
+            }
+            let server = ServerHandle::start(options).await.unwrap();
+            let origin = format!("http://{}", server.address());
+            let url = format!("{origin}/json/version?seed=one");
+            let version: Value = client()
+                .get(&url)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let profile = spawned(&mut events).await;
+            let endpoint = version["webSocketDebuggerUrl"].as_str().unwrap();
+            let first = noxviola_cloak::cdp::CdpClient::connect(endpoint, Default::default())
+                .await
+                .unwrap();
+            let second = noxviola_cloak::cdp::CdpClient::connect(endpoint, Default::default())
+                .await
+                .unwrap();
+            let closing = first.clone();
+            let rejected = tokio::spawn(async move {
+                closing
+                    .execute(
+                        "Browser.close",
+                        json!({"fixtureRejectAfterRelease":true}),
+                        None,
+                    )
+                    .await
+            });
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while let Some(command) = commands.recv().await {
+                    if command["params"]["fixtureRejectAfterRelease"] == true {
+                        return;
+                    }
+                }
+                panic!("fixture disappeared before accepting close");
+            })
+            .await
+            .unwrap();
+            second
+                .execute("Browser.close", json!({}), None)
+                .await
+                .unwrap();
+            release.send_replace(true);
+            assert!(
+                tokio::time::timeout(Duration::from_secs(3), rejected)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .is_err()
+            );
+            client()
+                .get(&url)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            let status: Value = client()
+                .get(format!("{origin}/profiles"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(
+                status["report"]["launched"], 2,
+                "one rejected close released a different successful command (bridge={bridge})"
+            );
+            assert_eq!(status["report"]["closed"], 1);
+            assert!(matches!(
+                events.try_recv(),
+                Ok(ProcessEvent::Stopped {
+                    termination_verified: true,
+                    temporary_profile_removed: true,
+                    ..
+                })
+            ));
+            let replacement = spawned(&mut events).await;
+            assert!(!profile.exists());
+            assert_ne!(profile, replacement);
+            first.close();
+            second.close();
+            let report = server.shutdown().await.unwrap();
+            assert_eq!(report.closed, 2);
+            assert_eq!(report.cleanup_failures, 0);
+            engine.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_close_tracking_rejects_duplicates_and_overflow_without_leaking_ownership() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as WireMessage;
+        for bridge in [false, true] {
+            for duplicate in [false, true] {
+                let root =
+                    tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+                let (endpoint, engine, mut commands, _) = mock_engine_with_commands().await;
+                let (mut options, mut events) = fixture_options(root.path(), Some(&endpoint));
+                options.max_in_flight_commands = 1;
+                if bridge {
+                    options
+                        .launch
+                        .options
+                        .context
+                        .extra_http_headers
+                        .insert("X-Fixture".into(), "defaults-active".into());
+                }
+                let server = ServerHandle::start(options).await.unwrap();
+                let origin = format!("http://{}", server.address());
+                let url = format!("{origin}/json/version?seed=one");
+                let version: Value = client()
+                    .get(&url)
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                let profile = spawned(&mut events).await;
+                let (mut socket, _) = tokio_tungstenite::connect_async(
+                    version["webSocketDebuggerUrl"].as_str().unwrap(),
+                )
+                .await
+                .unwrap();
+                socket
+                    .send(WireMessage::Text(
+                        json!({"id":1,"method":"Browser.close","params":{"fixtureHold":true}})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    while let Some(command) = commands.recv().await {
+                        if command["params"]["fixtureHold"] == true {
+                            return;
+                        }
+                    }
+                    panic!("fixture disappeared before accepting close");
+                })
+                .await
+                .unwrap();
+                let request = if duplicate {
+                    json!({"id":1,"method":"Browser.getVersion","params":{}})
+                } else {
+                    json!({"id":2,"method":"Browser.close","params":{"fixtureHold":true}})
+                };
+                socket
+                    .send(WireMessage::Text(request.to_string().into()))
+                    .await
+                    .unwrap();
+                let closed = tokio::time::timeout(Duration::from_secs(3), socket.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let WireMessage::Close(Some(frame)) = closed else {
+                    panic!("tracking violation must explicitly close the relay: {closed:?}");
+                };
+                assert_eq!(u16::from(frame.code), if duplicate { 1008 } else { 1013 });
+                client()
+                    .get(&url)
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap();
+                let status: Value = client()
+                    .get(format!("{origin}/profiles"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                assert_eq!(status["report"]["launched"], 2);
+                assert_eq!(status["report"]["closed"], 1);
+                assert!(matches!(
+                    events.try_recv(),
+                    Ok(ProcessEvent::Stopped {
+                        termination_verified: true,
+                        temporary_profile_removed: true,
+                        ..
+                    })
+                ));
+                let replacement = spawned(&mut events).await;
+                assert!(!profile.exists());
+                assert_ne!(profile, replacement);
+                let report = server.shutdown().await.unwrap();
+                assert_eq!(report.closed, 2);
+                assert_eq!(report.cleanup_failures, 0);
+                engine.abort();
+            }
+        }
     }
 
     fn obstruct_cleanup(root: &Path, profile: &Path) {

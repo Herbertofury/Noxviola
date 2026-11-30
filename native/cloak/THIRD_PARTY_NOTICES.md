@@ -23,6 +23,11 @@ JavaScript lockfile. Microsoft Playwright is licensed under Apache-2.0. Preserve
 adapted source. The Rust schema and integration make explicit where browser
 JavaScript is used to access the browser's IndexedDB API.
 
+The empty-file-selection behavior in `src/automation.rs` also uses Playwright
+1.65.0's `setInputFiles` behavior as a compatibility reference. Its DOM operation
+is independently written: assign an empty `DataTransfer` file list and dispatch
+the corresponding input/change events.
+
 Other Rust, Python, Node and .NET dependencies keep their individual licenses.
 In particular, the Windows no-replace publication helper uses pinned
 `renamest` 0.1.3 (MIT OR Apache-2.0); the owned-process wrapper uses pinned

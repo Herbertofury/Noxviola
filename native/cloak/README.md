@@ -160,9 +160,17 @@ supported viewport, screen, storage, permissions, headers, authentication,
 locale/timezone and media settings before author scripts run. It initializes
 storage once per client-created context. Helper targets remain private, and the
 relay coordinates debugger pauses with Playwright/Puppeteer autoattachment.
-Request-ID remapping preserves each client's IDs; a bounded command ledger and
-socket backpressure constrain relay buffering. Client-only `base_url` metadata
-and unknown unsupported settings produce explicit errors.
+Request-ID remapping preserves each client's IDs. `--max-in-flight-commands`
+bounds tracked commands on the context-defaults relay and outstanding
+`Browser.close` requests on every relay. Other direct-relay commands use socket
+backpressure. Duplicate outstanding close IDs and excess close tracking produce
+explicit connection errors. Client-only `base_url` metadata and unknown
+unsupported settings produce explicit errors.
+
+Remote close reserves the profile before its acknowledgement reaches the client.
+Discovery waits for verified teardown before reusing that profile key. A single
+cleanup task survives client disconnects and explicit shutdown; concurrent close
+rejections cannot make another accepted close appear available again.
 
 `serve --geoip-database` supplies the native resolver's database. Cloak's native
 timezone and locale switches remain in the selected external engine process.

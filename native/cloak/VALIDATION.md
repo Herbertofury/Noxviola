@@ -28,7 +28,7 @@ storage source. They are distinct from browser-engine acceptance.
 
 | Gate | Result at the expanded checkpoint |
 | --- | --- |
-| Complete native Rust suite | 209 passed, 0 failed; 11 explicit actual-browser gates ignored locally |
+| Complete native Rust suite | 217 passed, 0 failed; 11 explicit actual-browser gates ignored locally |
 | Native profile dependency path, runtime disabled | 42 passed, 0 failed; overlaps the complete suite |
 | Strict Clippy, all targets | Passed with warnings denied |
 | Formatting and diff whitespace checks | Passed |
@@ -45,21 +45,28 @@ They do not load the desktop graphics/media stack.
 
 ## Retained SDK verification
 
-| Component | Completed local result |
+| Component | Completed result |
 | --- | --- |
-| JavaScript package | Original pinned-lockfile build passed |
-| Full original JavaScript suite | 556 passed; 73 browser-dependent cases explicitly skipped |
-| Python suite without live-browser or external-DNS cases | 775 passed; 128 deselected: 124 browser/slow cases and four external-DNS cases |
-| Python update contracts | 65 passed after removing an inappropriate test-run update-freeze environment override |
+| JavaScript package | Original pinned-lockfile build passed locally and in hosted CI |
+| Full original JavaScript suite | 556 passed; 73 browser-dependent cases explicitly skipped, both locally and in hosted CI |
+| Python suite without live-browser or external-DNS cases | 775 passed locally; 128 deselected: 124 browser/slow cases and four external-DNS cases |
+| Python suite including external-DNS cases | 779 passed in hosted CI; 124 browser/slow cases deselected |
+| Python update contracts | 65 passed locally after removing an inappropriate test-run update-freeze environment override |
 | Python and JavaScript CLI entry points | Actual retained CLI help successfully executed through the Rust supervisor |
-| .NET | Build and original tests are included in hosted CI |
+| .NET | Hosted solution build passed; 523 tests passed, 59 browser cases skipped, 0 failed |
+| Native IndexedDB browser payload | All 6 model tests passed locally and in hosted CI |
+
+The retained SDK results above are from implementation commit `56781199` and
+[workflow run 46327204151](https://github.com/Herbertofury/Noxviola/actions/runs/46327204151).
+The Python job is `141548667643`, JavaScript/storage job `141548667319`, and .NET
+job `141548667566`. The .NET build reported three warnings and zero errors.
 
 The first Python run supplied `CLOAKBROWSER_AUTO_UPDATE=false`, which correctly
 changed the behavior of five update tests. Removing that test-run override
 restored their expected behavior; the retained source was not changed. Four
 Lambda URL-validation cases require public DNS for `example.com`; that DNS
 lookup is unavailable in the local execution environment. Those four original
-tests remain enabled in hosted CI.
+tests all passed in hosted CI.
 
 The IndexedDB model tests verify tagged-value serialization, null/falsy values,
 Date, BigInt, typed arrays, Map/Set cycles and reference identity, compound indexes,
@@ -89,6 +96,25 @@ then failed its strict successful/unforced close assertion. That failure is
 retained as evidence; fixture results do not retroactively turn it into a pass.
 The updated hosted workflow reruns the complete real-browser suite with
 `--no-fail-fast`, so every independent browser gate can report its result.
+
+The expanded implementation at `56781199` passed eight of eleven real-browser
+workflows on Chrome **158.0.8127.36**, including both real lifecycle checks,
+synchronous browser use, isolated contexts, remote defaults before page scripts,
+and IndexedDB restoration. Its complete native matrix identified additional
+platform and integration issues for a follow-up qualification:
+
+| Observed issue | Causal correction and regression |
+| --- | --- |
+| macOS license tests rejected the platform's `/var` ancestor alias | Resolve the selected existing parent before creating the private status directory; retain rejection of a linked root and parent traversal |
+| Windows profile acquisition queried a bare verbatim volume prefix | Carry the prefix until its root component forms a real directory; test canonical/standard path aliases, shared locks, seed reopening and preserved engine data |
+| A fake browser announced readiness before opening its shutdown FIFO | Open the reader first; a deterministic immediate-close regression failed before the fix and passed after it, with strict shutdown receipts unchanged |
+| Wheel commands stalled because public pages inherited hidden helper behavior | Keep public pages active for compositor acknowledgements, including after another tab opens; keep storage helpers hidden |
+| An empty native file path list left an existing file selection in Chrome | Assign an empty browser `FileList` and dispatch input/change events; retain the real selection-length and file-content assertions |
+| Remote `Browser.close` could acknowledge before discovery observed teardown | Reserve closing before forwarding, account for concurrent requests, and retain one independent cleanup owner through reply, rejection, disconnect and explicit shutdown |
+
+The existing native foundation regression workflow at `56781199` passed all
+**70 tests on each of Linux and Windows** in
+[run 46327204026](https://github.com/Herbertofury/Noxviola/actions/runs/46327204026).
 
 ## Expanded hosted qualification
 
@@ -127,6 +153,13 @@ The relay fixture uses a one-command budget to verify that internal resume traff
 cannot deadlock behind client backpressure. The native browser gates additionally
 check settings before first author script, cross-context isolation, locator/key/
 file actions, and IndexedDB round-trip through the public Context API.
+
+Five additional real-child/socket server regressions cover accepted and rejected
+remote closes, immediate profile reuse, client disconnect, explicit shutdown
+takeover, simultaneous closes from two connections, duplicate IDs and tracking
+overflow. Both direct and context-defaults relay paths run each case. Cleanup
+ownership is independent of the requesting connection, and capacity/profile
+ownership remains retained until verified teardown.
 
 ## Reproduction
 

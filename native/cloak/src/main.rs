@@ -151,7 +151,8 @@ struct ServeArgs {
     token_env: String,
     #[arg(long, default_value_t = 8)]
     max_sessions: usize,
-    /// Bound tracked commands while context defaults are applied; direct relay uses socket backpressure.
+    /// Bound tracked commands when context defaults are configured, and Browser.close requests on every relay.
+    /// Other direct-relay commands use socket backpressure.
     #[arg(long, default_value_t = 256)]
     max_in_flight_commands: usize,
     /// Zero disables idle expiry. Nonzero uses one-shot activity timers.

@@ -209,6 +209,14 @@ fn prepare_directory(path: &Path) -> Result<PathBuf, ProfileError> {
     let mut cursor = PathBuf::new();
     for component in absolute.components() {
         match component {
+            Component::Prefix(_) => {
+                // A Windows drive prefix (including \\?\C:) is not a
+                // directory. Inspect it only after RootDir completes the
+                // rooted path; querying the bare verbatim prefix fails with
+                // ERROR_INVALID_FUNCTION before any profile can be opened.
+                cursor.push(component.as_os_str());
+                continue;
+            }
             Component::ParentDir => {
                 return Err(ProfileError::UnsafePath(
                     "parent traversal is not permitted",

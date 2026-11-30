@@ -626,7 +626,7 @@ impl Context {
             .client
             .execute(
                 "Target.createTarget",
-                self.context_params(json!({"url": "about:blank", "background": true})),
+                self.context_params(json!({"url": "about:blank", "background": storage_helper})),
                 None,
             )
             .await?;
@@ -657,7 +657,7 @@ impl Context {
             .await?;
         let session_id = string_field(&attached, "sessionId")?;
         let page = self.page_from_session(target_id, session_id, storage_helper, true);
-        page.initialize().await?;
+        page.initialize(true).await?;
         Ok(page)
     }
 
@@ -1593,7 +1593,7 @@ async fn initialize_remote_target(
         .context
         .page_from_session(target, session.to_owned(), false, false);
     match kind {
-        "page" | "iframe" => page.initialize().await?,
+        "page" | "iframe" => page.initialize(kind == "page").await?,
         "worker" | "service_worker" | "shared_worker" => page.initialize_worker().await?,
         _ => {
             client
@@ -1698,7 +1698,7 @@ impl Page {
             .await?)
     }
 
-    async fn initialize(&self) -> Result<()> {
+    async fn initialize(&self, main_frame: bool) -> Result<()> {
         let mut events = self.client().subscribe();
         let weak = Arc::downgrade(&self.inner);
         let origin_task = tokio::spawn(async move {
@@ -1754,6 +1754,17 @@ impl Page {
             self.execute("Network.setBypassServiceWorker", json!({"bypass": true}))
                 .await?;
             return Ok(());
+        }
+        if main_frame {
+            // Chromium's wheel dispatch awaits a visual-state acknowledgement.
+            // Keep user pages compositor-active even after another tab opens,
+            // matching the upstream automation target policy. Storage helper
+            // pages and child iframe sessions must not take this ownership.
+            self.execute(
+                "Emulation.setFocusEmulationEnabled",
+                json!({"enabled": true}),
+            )
+            .await?;
         }
         let options = &self.inner.context.inner.options;
         if let Some(viewport) = &options.viewport {
@@ -2750,8 +2761,18 @@ impl Locator {
     }
 
     /// Select existing files through the browser's native file-input command.
-    /// An empty slice clears the selection. Paths are validated before dispatch.
+    /// An empty slice clears the selection and dispatches input/change events.
+    /// Paths are validated before dispatch.
     pub async fn set_input_files(&self, files: &[PathBuf]) -> Result<()> {
+        if files.is_empty() {
+            // Chromium's DOM.setFileInputFiles with an empty path list can be a
+            // no-op. Use the DOM's empty FileList operation, as the upstream
+            // automation adapter does, and notify the page of the real change.
+            self.page
+                .evaluate_isolated(&self.element_script("if(!(element instanceof HTMLInputElement) || element.type!=='file') throw new Error('Element is not a file input'); element.files = new DataTransfer().files; element.dispatchEvent(new Event('input', {bubbles:true,composed:true})); element.dispatchEvent(new Event('change', {bubbles:true})); return true;")?)
+                .await?;
+            return Ok(());
+        }
         let mut paths = Vec::with_capacity(files.len());
         for file in files {
             let path = tokio::fs::canonicalize(file).await?;
@@ -3363,6 +3384,7 @@ mod remote_target_tests {
                     .position(|request| request["method"] == "Runtime.runIfWaitingForDebugger")
                     .unwrap();
                 for method in [
+                    "Emulation.setFocusEmulationEnabled",
                     "Emulation.setDeviceMetricsOverride",
                     "Emulation.setTimezoneOverride",
                     "Emulation.setLocaleOverride",

@@ -55,6 +55,14 @@ async fn real_keyboard_unicode_typos_double_click_and_wheel() {
     let root = runtime_root();
     let browser = runtime::launch(test_request(root.path())).await.unwrap();
     let page = browser.context().new_page().await.unwrap();
+    // Ordinary pages must receive compositor frames. Chromium waits for a
+    // visual-state acknowledgement before dispatching wheel input, unlike
+    // keyboard and click events, so a hidden target can pass those then stall.
+    assert_eq!(
+        page.evaluate("document.visibilityState").await.unwrap(),
+        json!("visible"),
+        "new user pages must not inherit the storage helper's background policy"
+    );
     page.set_content("<textarea id='text' style='width:500px;height:120px'></textarea><button id='button' style='position:absolute;top:180px;left:80px;width:160px;height:50px'>Run</button><div style='height:4000px'></div>").await.unwrap();
     page.evaluate("window.observed={keys:0,trusted:true,clicks:[],double:0,wheel:0}; document.addEventListener('keydown',e=>{observed.keys++;observed.trusted&&=e.isTrusted}); document.querySelector('#button').addEventListener('click',e=>observed.clicks.push(e.detail)); document.querySelector('#button').addEventListener('dblclick',()=>observed.double++); document.addEventListener('wheel',e=>observed.wheel+=e.deltaY); document.querySelector('#text').focus();").await.unwrap();
     let mut planner = HumanPlanner::new(12, fast_config(), HumanPlatform::Windows).unwrap();
@@ -111,6 +119,16 @@ async fn real_keyboard_unicode_typos_double_click_and_wheel() {
         json!([1, 2])
     );
     assert_eq!(page.evaluate("observed.double").await.unwrap(), json!(1));
+
+    // A second user page becomes the active tab. The first still needs the
+    // automation focus/visibility policy so wheel input receives compositor
+    // acknowledgements without switching tabs or extending command timeouts.
+    let second = browser.context().new_page().await.unwrap();
+    assert_eq!(
+        page.evaluate("document.visibilityState").await.unwrap(),
+        json!("visible"),
+        "input on an existing page must remain live after another page opens"
+    );
     page.run_input_plan(&planner.scroll_notches(0, 3).unwrap())
         .await
         .unwrap();
@@ -124,6 +142,7 @@ async fn real_keyboard_unicode_typos_double_click_and_wheel() {
     let state = page.input_status().await;
     assert!(state.held_keys.is_empty() && state.held_buttons.is_empty());
     assert_eq!(state.last_cleanup_error, None);
+    second.close().await.unwrap();
     browser.close().await.unwrap();
 }
 

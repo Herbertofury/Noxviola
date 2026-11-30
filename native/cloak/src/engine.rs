@@ -116,11 +116,37 @@ impl fmt::Debug for LicenseGuard {
 
 impl LicenseGuard {
     pub fn create(runtime_root: &Path) -> io::Result<Self> {
-        crate::artifact::reject_symlink_ancestors(runtime_root)
+        if runtime_root
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+        {
+            return Err(io::Error::other(
+                "license status directory contains parent traversal",
+            ));
+        }
+        let metadata = fs::symlink_metadata(runtime_root)?;
+        #[cfg(windows)]
+        let is_link = {
+            use std::os::windows::fs::MetadataExt;
+            metadata.file_type().is_symlink() || metadata.file_attributes() & 0x400 != 0
+        };
+        #[cfg(not(windows))]
+        let is_link = metadata.file_type().is_symlink();
+        if !metadata.is_dir() || is_link {
+            return Err(io::Error::other(
+                "license status root is not a real directory",
+            ));
+        }
+        // The platform's temporary directory can have an aliased ancestor
+        // (macOS /var -> /private/var). Resolve that caller-selected parent
+        // before creating anything, then keep only the canonical private path
+        // for the guard's entire lifetime, including TempDir cleanup.
+        let runtime_root = fs::canonicalize(runtime_root)?;
+        crate::artifact::reject_symlink_ancestors(&runtime_root)
             .map_err(|_| io::Error::other("license status directory contains a link"))?;
         let directory = tempfile::Builder::new()
             .prefix("license-")
-            .tempdir_in(runtime_root)?;
+            .tempdir_in(&runtime_root)?;
         Ok(Self(Arc::new(GuardInner {
             path: directory.path().join("denial.json"),
             _directory: directory,
@@ -536,6 +562,39 @@ mod tests {
     use super::*;
     fn root() -> tempfile::TempDir {
         tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn license_status_resolves_parent_aliases_but_rejects_a_linked_root() {
+        let root = root();
+        let actual = root.path().join("actual");
+        let selected = actual.join("runtime");
+        fs::create_dir_all(&selected).unwrap();
+        let alias = root.path().join("alias");
+        std::os::unix::fs::symlink(&actual, &alias).unwrap();
+        let guard = LicenseGuard::create(&alias.join("runtime")).unwrap();
+        assert!(guard.status_file().starts_with(&selected));
+        fs::write(guard.status_file(), "77").unwrap();
+        assert_eq!(guard.denial(), Some(LicenseDenial::InvalidOrMissingKey));
+        drop(guard);
+        assert_eq!(fs::read_dir(&selected).unwrap().count(), 0);
+        assert!(LicenseGuard::create(&alias).is_err());
+        assert!(LicenseGuard::create(&selected.join("..")).is_err());
+        assert!(selected.is_dir());
+    }
+
+    #[test]
+    fn license_status_accepts_the_platform_temporary_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let guard = LicenseGuard::create(root.path()).unwrap();
+        assert!(
+            guard
+                .status_file()
+                .starts_with(root.path().canonicalize().unwrap())
+        );
+        fs::write(guard.status_file(), "76").unwrap();
+        assert_eq!(guard.denial(), Some(LicenseDenial::SessionLimit));
     }
 
     #[test]

@@ -752,36 +752,69 @@ fn input_cancellation_from_another_thread_releases_held_keys() {
 
 #[cfg(unix)]
 fn owned_fake_browser(fixture: &Fixture, root: &std::path::Path) -> PathBuf {
+    owned_fake_browser_with_deferred_consumer(fixture, root, false)
+}
+
+#[cfg(unix)]
+fn owned_fake_browser_with_deferred_consumer(
+    fixture: &Fixture,
+    root: &std::path::Path,
+    defer_consumer: bool,
+) -> PathBuf {
+    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
-    let fifo = root.join("child-exit.fifo");
     // POSIX mkfifo is available on both macOS and Linux; rustix's mkfifoat
     // wrapper is not exposed on Darwin. Keep the actual FIFO lifecycle test.
-    let created = std::process::Command::new("mkfifo")
-        .args(["-m", "600"])
-        .arg(&fifo)
-        .output()
-        .expect("run POSIX mkfifo for the owned browser fixture");
-    assert!(
-        created.status.success(),
-        "mkfifo fixture failed: {}",
-        String::from_utf8_lossy(&created.stderr)
-    );
+    let pipe = |name: &str| {
+        let path = root.join(name);
+        let created = std::process::Command::new("mkfifo")
+            .args(["-m", "600"])
+            .arg(&path)
+            .output()
+            .expect("run POSIX mkfifo for the owned browser fixture");
+        assert!(
+            created.status.success(),
+            "mkfifo fixture failed: {}",
+            String::from_utf8_lossy(&created.stderr)
+        );
+        let keeper = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        (path, keeper)
+    };
+    let (fifo, keeper) = pipe("child-exit.fifo");
+    let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
+    let (gate_setup, gate_wait, gate) = if defer_consumer {
+        let (path, release) = pipe("consumer-start.fifo");
+        (
+            format!("exec 3< {}\n", quote(path.to_str().unwrap())),
+            "IFS= read -r fixture_release <&3\n",
+            Some(release),
+        )
+    } else {
+        (String::new(), "", None)
+    };
     // The open writer keeps cat blocked; dropping it on Browser.close produces
     // EOF. No sleeps, subprocess polling, or real browser are involved.
-    let keeper = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&fifo)
-        .unwrap();
-    *fixture.state.close_hook.lock().unwrap() = Some(Box::new(move || drop(keeper)));
-    let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
+    *fixture.state.close_hook.lock().unwrap() = Some(Box::new(move || {
+        drop(keeper);
+        if let Some(mut gate) = gate {
+            // Deterministically resume the final consumer only after its last
+            // writer has gone, reproducing immediate-close launch scheduling.
+            gate.write_all(b"continue\n").unwrap();
+        }
+    }));
     let executable = root.join("browser-fixture");
+    // Open the shutdown reader before readiness. A reader opened only after
+    // Browser.close loses its writer and blocks in open instead of seeing EOF.
     std::fs::write(
         &executable,
         format!(
-            "#!/bin/sh\nprintf 'DevTools listening on %s\\n' {} >&2\nexec cat {}\n",
-            quote(&fixture.endpoint),
-            quote(fifo.to_str().unwrap())
+            "#!/bin/sh\nexec < {}\n{gate_setup}printf 'DevTools listening on %s\\n' {} >&2\n{gate_wait}exec cat\n",
+            quote(fifo.to_str().unwrap()),
+            quote(&fixture.endpoint)
         ),
     )
     .unwrap();
@@ -816,14 +849,17 @@ fn managed_descendants_retain_process_and_drop_waits_for_reaping() {
             stopped = Some(event);
         }
     }
-    assert!(matches!(
-        stopped,
-        Some(ProcessEvent::Stopped {
-            forced: false,
-            temporary_profile_removed: true,
-            ..
-        })
-    ));
+    assert!(
+        matches!(
+            &stopped,
+            Some(ProcessEvent::Stopped {
+                forced: false,
+                temporary_profile_removed: true,
+                ..
+            })
+        ),
+        "{stopped:?}"
+    );
 }
 
 #[cfg(unix)]
@@ -839,9 +875,30 @@ fn managed_explicit_close_returns_the_real_shutdown_receipt() {
     .unwrap();
     let profile = managed.receipt().profile.clone();
     let receipt = managed.close_with_report().unwrap();
-    assert!(receipt.exited_successfully && !receipt.forced && receipt.temporary_profile_removed);
+    assert!(
+        receipt.exited_successfully && !receipt.forced && receipt.temporary_profile_removed,
+        "{receipt:?}"
+    );
     assert!(!profile.exists());
     assert!(matches!(managed.close(), Err(BlockingError::Closed)));
+}
+
+#[cfg(unix)]
+#[test]
+fn immediate_close_before_consumer_exec_exits_without_forced_termination() {
+    let fixture = Fixture::start();
+    let root = owned_root();
+    let executable = owned_fake_browser_with_deferred_consumer(&fixture, root.path(), true);
+    let mut request = LaunchRequest::new(executable, root.path().join("sessions"));
+    request.shutdown_timeout = Duration::from_secs(1);
+    let managed = blocking::launch(request).unwrap();
+    let profile = managed.receipt().profile.clone();
+    let receipt = managed.close_with_report().unwrap();
+    assert!(
+        receipt.exited_successfully && !receipt.forced && receipt.temporary_profile_removed,
+        "{receipt:?}"
+    );
+    assert!(!profile.exists());
 }
 
 #[cfg(unix)]

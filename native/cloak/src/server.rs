@@ -24,7 +24,7 @@ use futures_util::{SinkExt, StreamExt, stream::FuturesUnordered};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     future::Future,
     future::IntoFuture,
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -69,9 +69,10 @@ pub struct ServeOptions {
     /// headers are never trusted implicitly.
     pub public_base_url: Option<String>,
     pub max_message_bytes: usize,
-    /// Per-client request ledger while the defaults bridge is active. Plain
-    /// relay has no ledger and uses transport backpressure. Internal resume
-    /// commands remain independent of this client request capacity.
+    /// Per-client request ledger while the defaults bridge is active, and the
+    /// outstanding Browser.close budget on every relay. Other plain-relay
+    /// commands use transport backpressure. Internal resume commands remain
+    /// independent of this client request capacity.
     pub max_in_flight_commands: usize,
 }
 
@@ -436,6 +437,8 @@ struct Lifecycle {
     connections: usize,
     generation: u64,
     closing: bool,
+    cleanup_started: bool,
+    remote_close_requests: usize,
     idle_task: Option<tokio::task::AbortHandle>,
 }
 
@@ -519,22 +522,7 @@ impl Pool {
                     }
                     EntryState::Ready(session) => {
                         if session.transport.is_closed() {
-                            let owner = {
-                                let mut lifecycle =
-                                    session.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
-                                if lifecycle.closing {
-                                    false
-                                } else {
-                                    lifecycle.closing = true;
-                                    if let Some(task) = lifecycle.idle_task.take() {
-                                        task.abort();
-                                    }
-                                    true
-                                }
-                            };
-                            if owner {
-                                self.spawn_close(key.clone(), entry.clone(), session.clone());
-                            }
+                            self.spawn_close(key.clone(), entry.clone(), session.clone());
                             receiver.changed().await.map_err(|_| {
                                 ApiError::unavailable("browser exit cleanup interrupted")
                             })?;
@@ -654,22 +642,7 @@ impl Pool {
                             weak_entry.upgrade(),
                             weak_session.upgrade(),
                         ) {
-                            let owner = {
-                                let mut lifecycle =
-                                    session.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
-                                if lifecycle.closing {
-                                    false
-                                } else {
-                                    lifecycle.closing = true;
-                                    if let Some(task) = lifecycle.idle_task.take() {
-                                        task.abort();
-                                    }
-                                    true
-                                }
-                            };
-                            if owner {
-                                pool.spawn_close(key, entry, session);
-                            }
+                            pool.spawn_close(key, entry, session);
                         }
                     });
                 }
@@ -793,22 +766,9 @@ impl Pool {
                         .map_err(|_| ApiError::unavailable("browser launch cleanup interrupted"))?;
                 }
                 EntryState::Ready(session) => {
-                    let owner = {
-                        let mut lifecycle =
-                            session.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
-                        if lifecycle.closing {
-                            false
-                        } else {
-                            lifecycle.closing = true;
-                            if let Some(task) = lifecycle.idle_task.take() {
-                                task.abort();
-                            }
-                            true
-                        }
-                    };
-                    if owner {
-                        self.spawn_close(key.to_owned(), entry.clone(), session);
-                    }
+                    // Explicit close/shutdown can take over a remote command
+                    // whose engine acknowledgement never arrives.
+                    self.spawn_close(key.to_owned(), entry.clone(), session);
                     state.changed().await.map_err(|_| {
                         ApiError::unavailable("browser process cleanup interrupted")
                     })?;
@@ -830,6 +790,20 @@ impl Pool {
     }
 
     fn spawn_close(self: &Arc<Self>, key: String, entry: Arc<Entry>, session: Arc<Session>) {
+        {
+            let mut lifecycle = session
+                .lifecycle
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if lifecycle.cleanup_started {
+                return;
+            }
+            lifecycle.cleanup_started = true;
+            lifecycle.closing = true;
+            if let Some(task) = lifecycle.idle_task.take() {
+                task.abort();
+            }
+        }
         // Once closure begins it owns a task independent of an HTTP caller.
         // Cancelling a request cannot strand a closing profile in the registry.
         let pool = self.clone();
@@ -935,6 +909,201 @@ impl Drop for ConnectionLease {
         }
         if let Some(pool) = self.pool.upgrade() {
             pool.arm_idle(&self.key, &self.entry, &self.session);
+        }
+    }
+}
+
+/// Reserve the process as soon as a remote close command is accepted by the
+/// relay. Chromium can acknowledge Browser.close before its other CDP sockets
+/// close; discovery must already wait for reaping at that point.
+struct RemoteCloseObserver {
+    pool: Weak<Pool>,
+    key: String,
+    entry: Arc<Entry>,
+    session: Arc<Session>,
+    pending: Mutex<HashSet<RemoteCloseKey>>,
+    capacity: usize,
+}
+
+type RemoteCloseKey = (String, Option<String>);
+
+struct RemoteCloseViolation {
+    code: u16,
+    reason: &'static str,
+}
+
+#[derive(Deserialize)]
+struct RemoteCommandHeader {
+    id: Option<Value>,
+    method: Option<String>,
+    #[serde(rename = "sessionId")]
+    session_id: Option<Value>,
+}
+
+impl RemoteCloseObserver {
+    fn new(lease: &ConnectionLease, capacity: usize) -> Arc<Self> {
+        Arc::new(Self {
+            pool: lease.pool.clone(),
+            key: lease.key.clone(),
+            entry: lease.entry.clone(),
+            session: lease.session.clone(),
+            pending: Mutex::new(HashSet::new()),
+            capacity,
+        })
+    }
+
+    fn request(
+        &self,
+        id: Option<Value>,
+        method: Option<&str>,
+        session_id: Option<Value>,
+    ) -> Result<(), RemoteCloseViolation> {
+        let Some(key) = Self::key(id.as_ref(), session_id.as_ref()) else {
+            return Ok(());
+        };
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if pending.contains(&key) {
+            return Err(RemoteCloseViolation {
+                code: 1008,
+                reason: "request id duplicates an outstanding Browser.close",
+            });
+        }
+        if method != Some("Browser.close") {
+            return Ok(());
+        }
+        let mut lifecycle = self
+            .session
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if lifecycle.cleanup_started {
+            return Ok(());
+        }
+        if pending.len() >= self.capacity {
+            return Err(RemoteCloseViolation {
+                code: 1013,
+                reason: "outstanding Browser.close request budget exceeded",
+            });
+        }
+        pending.insert(key);
+        lifecycle.remote_close_requests += 1;
+        lifecycle.closing = true;
+        if let Some(task) = lifecycle.idle_task.take() {
+            task.abort();
+        }
+        Ok(())
+    }
+
+    fn key(id: Option<&Value>, session_id: Option<&Value>) -> Option<RemoteCloseKey> {
+        let id = id.filter(|id| id.is_i64() || id.is_u64())?;
+        let session_id = match session_id.filter(|value| !value.is_null()) {
+            Some(value) => Some(value.as_str()?.to_owned()),
+            None => None,
+        };
+        Some((id.to_string(), session_id))
+    }
+
+    fn request_text(&self, text: &str) -> Result<(), RemoteCloseViolation> {
+        // Deserialize just the envelope: large evaluation/input parameters are
+        // skipped without constructing a second copy of their JSON values.
+        if let Ok(command) = serde_json::from_str::<RemoteCommandHeader>(text) {
+            self.request(command.id, command.method.as_deref(), command.session_id)?;
+        }
+        Ok(())
+    }
+
+    fn request_value(&self, command: &Value) -> Result<(), RemoteCloseViolation> {
+        self.request(
+            command.get("id").cloned(),
+            command.get("method").and_then(Value::as_str),
+            command.get("sessionId").filter(|id| !id.is_null()).cloned(),
+        )
+    }
+
+    fn reply_text(&self, text: &str) {
+        let waiting = !self
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_empty();
+        if waiting && let Ok(value) = serde_json::from_str::<Value>(text) {
+            self.reply(&value);
+        }
+    }
+
+    /// Called after the original response has been flushed to the client. The
+    /// closing reservation precedes that response; cleanup can now close the
+    /// relay without losing the successful command acknowledgement.
+    fn reply(&self, value: &Value) {
+        if value.get("result").is_none() && value.get("error").is_none() {
+            return;
+        }
+        let Some(key) = Self::key(value.get("id"), value.get("sessionId")) else {
+            return;
+        };
+        let matched = self
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&key);
+        if !matched {
+            return;
+        }
+        let Some(pool) = self.pool.upgrade() else {
+            return;
+        };
+        let rejected = value.get("error").is_some() && !self.session.transport.is_closed();
+        if !rejected {
+            // Latch cleanup before releasing this reservation: a concurrent
+            // rejection must not observe zero pending requests in between.
+            pool.spawn_close(self.key.clone(), self.entry.clone(), self.session.clone());
+        }
+        let available = {
+            let mut lifecycle = self
+                .session
+                .lifecycle
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            lifecycle.remote_close_requests -= 1;
+            if rejected && !lifecycle.cleanup_started && lifecycle.remote_close_requests == 0 {
+                // Only the final rejected request may undo reservations from
+                // this or other relay connections. Active cleanup never resets.
+                lifecycle.closing = false;
+                self.entry
+                    .state
+                    .send_replace(EntryState::Ready(self.session.clone()));
+                true
+            } else {
+                false
+            }
+        };
+        if available {
+            pool.arm_idle(&self.key, &self.entry, &self.session);
+        }
+    }
+}
+
+impl Drop for RemoteCloseObserver {
+    fn drop(&mut self) {
+        let pending = self
+            .pending
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner())
+            .len();
+        if pending != 0 {
+            // The client/engine may disconnect after accepting the command but
+            // before replying. Cleanup ownership must outlive that connection.
+            if let Some(pool) = self.pool.upgrade() {
+                pool.spawn_close(self.key.clone(), self.entry.clone(), self.session.clone());
+            }
+            self.session
+                .lifecycle
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remote_close_requests -= pending;
         }
     }
 }
@@ -1254,7 +1423,7 @@ async fn proxy_socket(
     client: WebSocket,
     endpoint: String,
     mut stop: watch::Receiver<bool>,
-    _lease: ConnectionLease,
+    lease: ConnectionLease,
     max_message_bytes: usize,
     max_in_flight_commands: usize,
 ) {
@@ -1274,7 +1443,8 @@ async fn proxy_socket(
     };
     let (mut client_sink, mut client_stream) = client.split();
     let (mut engine_sink, mut engine_stream) = engine.split();
-    if let Some(defaults) = &_lease.session._defaults {
+    let remote_close = RemoteCloseObserver::new(&lease, max_in_flight_commands);
+    if let Some(defaults) = &lease.session._defaults {
         proxy_socket_with_defaults(
             client_sink,
             client_stream,
@@ -1284,6 +1454,7 @@ async fn proxy_socket(
             defaults.clone(),
             max_message_bytes,
             max_in_flight_commands,
+            Some(remote_close),
         )
         .await;
         return;
@@ -1291,7 +1462,12 @@ async fn proxy_socket(
     let to_engine = async {
         while let Some(Ok(message)) = client_stream.next().await {
             let message = match message {
-                ClientMessage::Text(value) => EngineMessage::Text(value.to_string().into()),
+                ClientMessage::Text(value) => {
+                    if let Err(error) = remote_close.request_text(&value) {
+                        return Some(error);
+                    }
+                    EngineMessage::Text(value.to_string().into())
+                }
                 ClientMessage::Binary(value) => EngineMessage::Binary(value),
                 ClientMessage::Ping(value) => EngineMessage::Ping(value),
                 ClientMessage::Pong(value) => EngineMessage::Pong(value),
@@ -1301,6 +1477,7 @@ async fn proxy_socket(
                 break;
             }
         }
+        None
     };
     let to_client = async {
         while let Some(Ok(message)) = engine_stream.next().await {
@@ -1312,12 +1489,30 @@ async fn proxy_socket(
                 EngineMessage::Close(_) => break,
                 EngineMessage::Frame(_) => continue,
             };
+            let reply = match &message {
+                ClientMessage::Text(text) => Some(text.clone()),
+                _ => None,
+            };
             if client_sink.send(message).await.is_err() {
                 break;
             }
+            if let Some(reply) = reply {
+                remote_close.reply_text(&reply);
+            }
         }
     };
-    tokio::select! { _ = to_engine => {}, _ = to_client => {}, _ = stop.changed() => {} }
+    let violation = tokio::select! { result = to_engine => result, _ = to_client => None, _ = stop.changed() => None };
+    // Transfer any accepted close to the independent process owner before a
+    // slow peer can delay the final WebSocket close-frame flush.
+    drop(remote_close);
+    if let Some(violation) = violation {
+        let _ = client_sink
+            .send(ClientMessage::Close(Some(axum::extract::ws::CloseFrame {
+                code: violation.code,
+                reason: violation.reason.into(),
+            })))
+            .await;
+    }
 }
 
 struct ProxyRequest {
@@ -1429,6 +1624,7 @@ async fn proxy_socket_with_defaults(
     defaults: Arc<crate::automation::RemoteTargetDefaults>,
     budget: usize,
     max_in_flight_commands: usize,
+    remote_close: Option<Arc<RemoteCloseObserver>>,
 ) {
     use crate::automation::RemoteTargetStatus;
     let ids = Arc::new(ProxyIds::default());
@@ -1443,6 +1639,7 @@ async fn proxy_socket_with_defaults(
     };
     let send = outbound.clone();
     let command_ids = ids.clone();
+    let command_close = remote_close.clone();
     let from_client = async move {
         while let Some(Ok(message)) = client_stream.next().await {
             let message = match message {
@@ -1453,6 +1650,11 @@ async fn proxy_socket_with_defaults(
                             .filter(|id| id.is_i64() || id.is_u64())
                             .cloned()
                     {
+                        if let Some(close) = &command_close
+                            && let Err(error) = close.request_value(&value)
+                        {
+                            return Some(error);
+                        }
                         let Ok(permit) = capacity.clone().acquire_owned().await else {
                             break;
                         };
@@ -1474,6 +1676,7 @@ async fn proxy_socket_with_defaults(
                 break;
             }
         }
+        None
     };
     let to_client = async {
         let mut waiting = FuturesUnordered::<TargetReadyFuture>::new();
@@ -1575,18 +1778,31 @@ async fn proxy_socket_with_defaults(
                 {
                     initialized.remove(target);
                 }
-                if !internal
-                    && client_sink
+                if !internal {
+                    if client_sink
                         .send(ClientMessage::Text(value.to_string().into()))
                         .await
                         .is_err()
-                {
-                    return;
+                    {
+                        return;
+                    }
+                    if let Some(close) = &remote_close {
+                        close.reply(&value);
+                    }
                 }
             }
         }
     };
-    tokio::select! { _ = writing => {}, _ = from_client => {}, _ = to_client => {}, _ = stop.changed() => {} }
+    let violation = tokio::select! { _ = writing => None, result = from_client => result, _ = to_client => None, _ = stop.changed() => None };
+    drop(remote_close);
+    if let Some(violation) = violation {
+        let _ = client_sink
+            .send(ClientMessage::Close(Some(axum::extract::ws::CloseFrame {
+                code: violation.code,
+                reason: violation.reason.into(),
+            })))
+            .await;
+    }
 }
 
 #[cfg(test)]
@@ -1780,6 +1996,7 @@ mod relay_tests {
                             bridge,
                             1024 * 1024,
                             1,
+                            None,
                         )
                         .await;
                     })
@@ -1856,6 +2073,23 @@ mod relay_tests {
         );
         {
             let requests = requests.lock().unwrap();
+            assert!(
+                requests
+                    .iter()
+                    .filter(
+                        |(peer, request)| *peer == 0 && request["method"] == "Target.createTarget"
+                    )
+                    .all(|(_, request)| request["params"]["background"] == true),
+                "internal storage helpers must not take foreground ownership"
+            );
+            assert!(
+                !requests.iter().any(|(_, request)| request["method"]
+                    == "Emulation.setFocusEmulationEnabled"
+                    && request["sessionId"]
+                        .as_str()
+                        .is_some_and(|session| session.starts_with("control-helper-"))),
+                "storage helpers must not enable focus emulation"
+            );
             let restore = requests
                 .iter()
                 .position(|(peer, request)| {

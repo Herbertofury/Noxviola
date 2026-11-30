@@ -1,8 +1,9 @@
 //! Noxviola-only session location and single-writer checkpoint worker.
 //! Hermes is MPL-2.0; Noxviola's separate session core is GPL-3.0-only.
+use noxviola_cloak::native_profile::NativeProfile;
 use noxviola_core::{LoadedSession, Session};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io,
     path::PathBuf,
     rc::Rc,
@@ -22,9 +23,10 @@ pub struct SaveResult {
 pub struct SessionStore {
     // Keep the lock alive through the final worker join.
     _lock: File,
+    _profile: Rc<NativeProfile>,
     sender: Sender<Message>,
     pub results: Rc<Receiver<SaveResult>>,
-    worker: JoinHandle<Result<(), String>>,
+    worker: Option<JoinHandle<Result<(), String>>>,
 }
 
 pub fn data_dir() -> io::Result<PathBuf> {
@@ -46,20 +48,13 @@ pub fn data_dir() -> io::Result<PathBuf> {
 }
 
 impl SessionStore {
-    pub fn open() -> Result<(Session, Self), Box<dyn std::error::Error>> {
-        let dir = data_dir()?;
+    pub fn open(
+        profile: impl Into<Rc<NativeProfile>>,
+    ) -> Result<(Session, Self), Box<dyn std::error::Error>> {
+        let profile = profile.into();
+        let dir = profile.directory().to_owned();
         fs::create_dir_all(&dir)?;
-        let lock = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .open(dir.join("session.lock"))?;
-        fs2::FileExt::try_lock_exclusive(&lock).map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!("Cannot acquire Noxviola session lock: {error}"),
-            )
-        })?;
+        let lock = profile.lock_legacy_session()?;
         let path = dir.join("browser-session.json");
         let restored = match noxviola_core::load(&path)? {
             LoadedSession::New(session) | LoadedSession::Primary(session) => session,
@@ -102,9 +97,10 @@ impl SessionStore {
             restored,
             Self {
                 _lock: lock,
+                _profile: profile,
                 sender,
                 results: Rc::new(results),
-                worker,
+                worker: Some(worker),
             },
         ))
     }
@@ -113,14 +109,27 @@ impl SessionStore {
         self.sender.clone()
     }
 
-    pub fn finish(self, session: Option<Session>) -> Result<(), Box<dyn std::error::Error>> {
+    pub fn finish(mut self, session: Option<Session>) -> Result<(), Box<dyn std::error::Error>> {
         self.sender
             .send(Message::Finish(session))
             .map_err(|_| io::Error::other("Session worker disconnected"))?;
         self.worker
+            .take()
+            .expect("session worker is owned until finish")
             .join()
             .map_err(|_| io::Error::other("Session worker panicked"))?
             .map_err(io::Error::other)?;
         Ok(())
+    }
+}
+
+impl Drop for SessionStore {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            // Drain already queued saves before releasing either profile lock,
+            // including startup/UI failure paths that never called finish().
+            let _ = self.sender.send(Message::Finish(None));
+            let _ = worker.join();
+        }
     }
 }

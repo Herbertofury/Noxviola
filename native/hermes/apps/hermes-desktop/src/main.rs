@@ -33,12 +33,22 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
+    let profile_options =
+        noxviola_cloak::native_profile::NativeProfileOptions::parse(std::env::args_os().skip(1))?;
+    if profile_options.help {
+        print!("{}", noxviola_cloak::native_profile::NATIVE_PROFILE_HELP);
+        return Ok(());
+    }
+    // Keep one independent lease owner alive until the window's rendering
+    // notifier (and its Servo runtime) has been destroyed, even after saving.
+    let profile =
+        Rc::new(profile_options.acquire(&session::data_dir()?, &std::env::current_exe()?)?);
+    let engine_data_dir = profile.prepare_engine_directory()?;
+
     use_automatic_gpu_selection();
     select_hardware_accelerated_backend()?;
 
-    let (restored, session_store) = session::SessionStore::open()?;
-    let engine_data_dir = session::data_dir()?.join("engine");
-    std::fs::create_dir_all(&engine_data_dir)?;
+    let (restored, session_store) = session::SessionStore::open(Rc::clone(&profile))?;
     let window = MainWindow::new()?;
     let controller = Rc::new(RefCell::new(BrowserController::from_session(restored)?));
     let web_view_focused = Rc::new(Cell::new(false));
@@ -155,6 +165,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         .err()
         .map(|_| controller.borrow().session_snapshot());
     let save_result = session_store.finish(fallback_snapshot);
+    drop(window);
+    drop(profile);
     window_result?;
     save_result?;
     Ok(())

@@ -1,0 +1,150 @@
+{
+  "schema_version": 1,
+  "reference_commit": "8a5dafd5520f003f4ec646589694f1e943ce83b1",
+  "policy": "Retain every functional component until its Rust replacement is accepted; keep executable compatibility paths during conversion.",
+  "excluded_scope": [
+    "end_user_distribution"
+  ],
+  "milestones": [
+    {
+      "id": "R1",
+      "name": "Complete native client and language adapter surface",
+      "state": "native_core_present_retained_adapters_available",
+      "retained": [
+        "upstream/cloakbrowser",
+        "upstream/js/src",
+        "upstream/dotnet/src"
+      ],
+      "remaining_conversion": [
+        "complete locator and frame behavior",
+        "SDK request and routing APIs",
+        "workers and events",
+        "downloads",
+        "tracing",
+        "HAR and video",
+        "language object delegation"
+      ],
+      "acceptance": "Run the preserved wrapper/delegation tests against the Rust-backed adapters and compare complete browser workflows, including cancellation and error propagation."
+    },
+    {
+      "id": "R2",
+      "name": "Complete native human action and selector pipeline",
+      "state": "native_plans_and_dispatch_present_retained_full_pipeline_available",
+      "retained": [
+        "upstream/cloakbrowser/human",
+        "upstream/js/src/human",
+        "upstream/js/src/human-puppeteer",
+        "upstream/dotnet/src/CloakBrowser/Human",
+        "upstream/dotnet/src/CloakBrowser/Wrappers"
+      ],
+      "remaining_conversion": [
+        "all per-call overrides",
+        "all actionability conditions",
+        "frame and element-handle interception",
+        "complete selector reads including closed-shadow mode",
+        "all drag, select, check and touch workflows"
+      ],
+      "acceptance": "Preserve every configuration option and SDK action; run the original human-engine tests against real pages and the accepted native replacement."
+    },
+    {
+      "id": "R3",
+      "name": "Native account, resolver and diagnostics clients",
+      "state": "native_license_guards_present_retained_service_clients_available",
+      "retained": [
+        "upstream/cloakbrowser/license.py",
+        "upstream/cloakbrowser/download.py",
+        "upstream/cloakbrowser/__main__.py",
+        "upstream/js/src",
+        "upstream/dotnet/src/CloakBrowser.Cli"
+      ],
+      "remaining_conversion": [
+        "account-aware validation and tier reporting",
+        "normal free-key claim/login/logout",
+        "exact stable and preview resolution",
+        "vendor checksum protocol",
+        "complete font and dependency diagnostics"
+      ],
+      "acceptance": "Match preserved request/response and extraction contracts; verify authorized account flows without bypassing entitlement. End-user release distribution remains excluded."
+    },
+    {
+      "id": "R4",
+      "name": "Native GeoIP acquisition and media helper",
+      "state": "native_proxy_resolution_and_existing_CDM_support_present",
+      "retained": [
+        "upstream/cloakbrowser/geoip.py",
+        "upstream/cloakbrowser/widevine.py",
+        "upstream/bin/fetch-widevine.py"
+      ],
+      "remaining_conversion": [
+        "GeoIP database acquisition and refresh",
+        "full CDM acquisition helper",
+        "font/persona qualification",
+        "real media playback"
+      ],
+      "acceptance": "Exercise cache freshness, failed downloads, proxy egress and explicit overrides; verify the selected licensed media implementation through playback."
+    },
+    {
+      "id": "R5",
+      "name": "Native server and integration equivalence",
+      "state": "native_CDP_service_present_retained_exact_server_and_integrations_available",
+      "retained": [
+        "upstream/bin/cloakserve",
+        "upstream/examples/integrations",
+        "upstream/js/examples",
+        "upstream/Dockerfile",
+        "upstream/flake.nix"
+      ],
+      "remaining_conversion": [
+        "daemon exit-after-idle",
+        "exact query conflict/default semantics",
+        "complete forwarded URL behavior",
+        "framework-specific acceptance",
+        "portable development and deployment command coverage"
+      ],
+      "acceptance": "Run the original service contracts and each preserved integration against the selected endpoint; preserve profile isolation and supported client behavior."
+    },
+    {
+      "id": "R6",
+      "name": "Rust engine replacement for retained Cloak Chromium behavior",
+      "state": "caller_supplied_Cloak_engine_adapter_present",
+      "retained": [
+        "caller-provided licensed Cloak Chromium executable; never bundled"
+      ],
+      "remaining_conversion": [
+        "canvas",
+        "WebGL/GPU",
+        "audio",
+        "fonts",
+        "screen/hardware",
+        "navigator/automation",
+        "WebRTC",
+        "network timing",
+        "TLS/HTTP",
+        "portable cookies",
+        "native SOCKS UDP/QUIC",
+        "transparent proxy and DNS",
+        "speech voices",
+        "storage quota",
+        "closed-shadow behavior",
+        "extension APIs",
+        "search and third-party-cookie controls"
+      ],
+      "acceptance": "Implement observable engine behavior from authorized specifications and measurements, then compare the same workload with the pinned engine build. Public wrapper source does not contain the proprietary Chromium patch implementation."
+    },
+    {
+      "id": "R7",
+      "name": "Native desktop and Rust dependency qualification",
+      "state": "native_profile_and_session_integration_present",
+      "retained": [
+        "../../hermes Servo/Slint native desktop and its existing engine dependencies"
+      ],
+      "remaining_conversion": [
+        "remaining non-Rust engine dependencies",
+        "rendered native desktop acceptance",
+        "extensions and media acceptance",
+        "all supported host and architecture qualification"
+      ],
+      "acceptance": "Verify real profile/container isolation, split view, portable settings, session locks and extensions in the rendered native browser; qualify dependency replacements without losing existing behavior."
+    }
+  ]
+}

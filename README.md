@@ -23,6 +23,8 @@ Enderloom is the starting point. Technology choices will be evaluated against re
 
 **Forge Studio** is the planned integrated extension-development workspace: create and edit Rust or standard WebExtensions, build and reload into isolated live website test panes, inspect runtime behavior, benchmark and optimize, and package extensions without leaving Noxviola. It expands developer mode into a complete local development environment; runtime and UI acceptance are required before release claims.
 
+**Forge Scripts & Styles** is the planned built-in userscript and userstyle platform, targeting Greasemonkey, Tampermonkey, Violentmonkey, ScriptCat, FireMonkey and Stylus feature parity: existing script formats and GM APIs, catalog imports, live site customization, background/scheduled scripts, migration, backups and verified Rust acceleration. No third-party manager should be needed for qualified workflows. Feature parity remains an implementation and runtime acceptance goal.
+
 [Flagship implementation and acceptance roadmap](https://github.com/Herbertofury/Noxviola/issues/20)
 
 ## Current status

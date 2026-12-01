@@ -21,6 +21,8 @@ Enderloom is the starting point. Technology choices will be evaluated against re
 
 **Rust-first browser extensions, with backwards compatibility and verified automatic optimization.** The planned extension platform will support Rust-authored plugins and preserve ordinary Chromium/Firefox extension compatibility through tested host adapters. A local converter will analyze existing JavaScript/TypeScript extensions, generate eligible Rust/WebAssembly implementations, and retain a candidate only after equivalent functionality, permission boundaries and measurable performance improvements are proven. Original implementations remain available with transparent fallback and rollback. No universal conversion, performance gain or shipped runtime is claimed yet.
 
+**Forge Studio** is the planned integrated extension-development workspace: create and edit Rust or standard WebExtensions, build and reload into isolated live website test panes, inspect runtime behavior, benchmark and optimize, and package extensions without leaving Noxviola. It expands developer mode into a complete local development environment; runtime and UI acceptance are required before release claims.
+
 [Flagship implementation and acceptance roadmap](https://github.com/Herbertofury/Noxviola/issues/20)
 
 ## Current status

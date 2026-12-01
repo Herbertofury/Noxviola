@@ -17,6 +17,12 @@ Noxviola is being developed around named browsing identities, a local-first coll
 
 Enderloom is the starting point. Technology choices will be evaluated against real compatibility, privacy, resource use and performance requirements, rather than promises of being faster or lighter without evidence.
 
+## Flagship direction: Noxviola Extension Forge
+
+**Rust-first browser extensions, with backwards compatibility and verified automatic optimization.** The planned extension platform will support Rust-authored plugins and preserve ordinary Chromium/Firefox extension compatibility through tested host adapters. A local converter will analyze existing JavaScript/TypeScript extensions, generate eligible Rust/WebAssembly implementations, and retain a candidate only after equivalent functionality, permission boundaries and measurable performance improvements are proven. Original implementations remain available with transparent fallback and rollback. No universal conversion, performance gain or shipped runtime is claimed yet.
+
+[Flagship implementation and acceptance roadmap](https://github.com/Herbertofury/Noxviola/issues/20)
+
 ## Current status
 
 The public website is live. The experimental browser implementation is in **draft PR #5**, not merged into this branch. There is **no stable browser release**. Logic and packaging checks are not native acceptance; real browsing, session isolation, media support, security and performance still require verification.

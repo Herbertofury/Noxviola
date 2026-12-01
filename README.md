@@ -26,3 +26,8 @@ The public website is live. The experimental browser implementation is in **draf
 The assistant’s full cross-project backlog is maintained on one [Assistant-Backlog wiki page](https://github.com/Herbertofury/Noxviola/wiki/Assistant%E2%80%90Backlog). Historical records and files remain preserved; this front-page refresh does not remove them or mark unfinished work complete.
 
 Never commit private profiles, account records, credentials or personal collections to this public repository.
+
+
+## Shared browser technology
+
+Noxviola is also the **canonical reusable browser engine and host SDK** for the owned application portfolio, including Mod Workshop, Mod Organizer variants and Enderloom. See [the owner contract and pinned migration sources](docs/SHARED-BROWSER-TECHNOLOGY.md). The first native consumer-host candidate is [source commit 2122e9f](https://github.com/Herbertofury/Noxviola/commit/2122e9f14f844fbbb8b4d2dd00a24e7b59382787); this is not a stable release or a verified embedded browser.

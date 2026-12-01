@@ -130,6 +130,16 @@ impl BrowserController {
         tab_id
     }
 
+    /// Initialize a new tab at the requested address without queuing a second
+    /// navigation. The renderer creates a new WebView at the initial state URL.
+    /// Use only when a new view is being created (not for an existing view).
+    pub fn open_tab_with_url(&mut self, input: &str) -> Result<TabId, AddressResolutionError> {
+        let url = resolve_address(input)?.to_string();
+        let tab_id = self.open_tab();
+        self.active_state_mut().apply(BrowserEvent::AddressChanged { url });
+        Ok(tab_id)
+    }
+
     pub fn select_tab(&mut self, tab_id: TabId) -> bool {
         if self.tabs.iter().any(|tab| tab.id() == tab_id) {
             self.active_tab_id = tab_id;

@@ -57,9 +57,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let window = MainWindow::new()?;
     let controller = Rc::new(RefCell::new(BrowserController::from_session(restored)?));
     if let Some(request) = &host_launch {
-        let mut controller = controller.borrow_mut();
-        controller.open_tab();
-        controller.queue_navigation(&request.url)?;
+        controller.borrow_mut().open_tab_with_url(&request.url)?;
     }
     let web_view_focused = Rc::new(Cell::new(false));
 

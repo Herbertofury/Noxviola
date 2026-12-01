@@ -305,3 +305,15 @@ fn next_tab_selection_wraps_in_both_directions() {
     controller.select_next_tab(true);
     assert_eq!(controller.active_tab_id(), second_tab_id);
 }
+
+#[test]
+fn consumer_initial_tab_does_not_queue_duplicate_navigation() {
+    let mut controller = talaria_core::BrowserController::new(talaria_core::BrowserState::default());
+    let original_count = controller.tabs().len();
+    let tab = controller.open_tab_with_url("https://example.com/mod?id=42").unwrap();
+    assert_eq!(controller.active_tab_id(), tab);
+    assert_eq!(controller.active_state().url(), "https://example.com/mod?id=42");
+    assert_eq!(controller.tabs().len(), original_count + 1);
+    assert!(controller.next_command().is_none());
+    assert!(controller.session_snapshot().tabs.iter().any(|t| t.url == "https://example.com/mod?id=42"));
+}

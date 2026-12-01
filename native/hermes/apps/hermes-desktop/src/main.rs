@@ -33,14 +33,34 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
+    let host_launch = if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new(noxviola_core::host::LAUNCH_FLAG))
+    {
+        Some(noxviola_core::host::HostLaunch::read_from(std::io::stdin().lock())?)
+    } else {
+        None
+    };
+    let data_dir = match &host_launch {
+        Some(request) => request.profile_dir()?,
+        None => session::data_dir()?,
+    };
+    let (restored, session_store) = session::SessionStore::open_at(&data_dir)?;
+    let engine_data_dir = if host_launch.is_some() {
+        noxviola_core::host::child_directory(&data_dir, std::ffi::OsStr::new("engine"))?
+    } else {
+        let path = data_dir.join("engine");
+        std::fs::create_dir_all(&path)?;
+        path
+    };
     use_automatic_gpu_selection();
     select_hardware_accelerated_backend()?;
-
-    let (restored, session_store) = session::SessionStore::open()?;
-    let engine_data_dir = session::data_dir()?.join("engine");
-    std::fs::create_dir_all(&engine_data_dir)?;
     let window = MainWindow::new()?;
     let controller = Rc::new(RefCell::new(BrowserController::from_session(restored)?));
+    if let Some(request) = &host_launch {
+        let mut controller = controller.borrow_mut();
+        controller.open_tab();
+        controller.queue_navigation(&request.url)?;
+    }
     let web_view_focused = Rc::new(Cell::new(false));
 
     connect_servo_runtime(

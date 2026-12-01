@@ -4,7 +4,7 @@ use noxviola_core::{LoadedSession, Session};
 use std::{
     fs::{self, File, OpenOptions},
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::mpsc::{self, Receiver, Sender},
     thread::{self, JoinHandle},
@@ -46,9 +46,8 @@ pub fn data_dir() -> io::Result<PathBuf> {
 }
 
 impl SessionStore {
-    pub fn open() -> Result<(Session, Self), Box<dyn std::error::Error>> {
-        let dir = data_dir()?;
-        fs::create_dir_all(&dir)?;
+    pub fn open_at(dir: &Path) -> Result<(Session, Self), Box<dyn std::error::Error>> {
+        fs::create_dir_all(dir)?;
         let lock = OpenOptions::new()
             .create(true)
             .read(true)

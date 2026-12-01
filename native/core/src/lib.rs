@@ -7,6 +7,8 @@
 //! experimental browser in PR #5 (GPL-3.0-only), which in turn documents
 //! Enderloom provenance. No private user data is included.
 
+pub mod host;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{

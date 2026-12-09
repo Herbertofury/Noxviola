@@ -62,6 +62,7 @@ class DownloadManager extends EventEmitter {
     this.directory = directory; this.reveal = reveal; this.getIdentities = getIdentities; this.now = now;
     this.store = file === undefined ? null : new DownloadStore(file);
     this.records = new Map(); this.sessions = new Map(); this.pending = new Set();
+    this.requested = new Map(); this.ownedInitiators = new WeakSet();
     this.queued = false; this.disposed = false; this.lastStatus = null;
     this.status = this.store ? 'unopened' : 'memory'; this.error = null;
   }
@@ -228,7 +229,7 @@ class DownloadManager extends EventEmitter {
       data.error = error.message; data.state = 'interrupted'; data.terminal = true; data.finishedAt = this._time();
       this._detach(row);
       try { item.cancel(); } catch { /* Destination/capture failure is already visible. */ }
-      this._checkpoint(row); this.changed(); return;
+      this._checkpoint(row); this.changed(); return row;
     }
     const update = (_event, state) => { if (!this.disposed && row.item) this._refresh(row, state); };
     const done = (_event, state) => {
@@ -241,6 +242,39 @@ class DownloadManager extends EventEmitter {
     };
     row.listeners = {update, done}; item.on('updated', update); item.once('done', done);
     this._checkpoint(row); this.changed();
+    return row;
+  }
+  // Only a browser-owned, dedicated initiator may be given here by the host.
+  // Electron's will-download event, not a URL lookup or a guessed ID, proves
+  // which native item belongs to this request before handing back its receipt.
+  requestFrom(session, owner, initiator, url, {timeout = 10000} = {}) {
+    this._alive(); this._owner(owner);
+    if (this.sessions.get(session)?.identity !== owner || initiator?.session !== session ||
+        initiator.isDestroyed?.() || typeof initiator.downloadURL !== 'function') {
+      throw storage.fail('The download source is not in this browser identity.', 'WRONG_DOWNLOAD_IDENTITY');
+    }
+    let source;
+    try { source = new URL(url); } catch { throw storage.fail('A web download URL is required.'); }
+    if (typeof url !== 'string' || !['http:', 'https:'].includes(source.protocol) || source.username || source.password) {
+      throw storage.fail('A web download URL without embedded credentials is required.');
+    }
+    if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 30000) throw storage.fail('Invalid download start timeout.');
+    if (this.ownedInitiators.has(initiator)) throw storage.fail('This download source has already been used.', 'DOWNLOAD_SOURCE_USED');
+    return new Promise((resolve, reject) => {
+      let timer, finished = false;
+      const finish = (error, value) => {
+        if (finished) return;
+        finished = true; clearTimeout(timer);
+        this.requested.delete(initiator);
+        if (error) reject(error); else resolve(value);
+      };
+      this.ownedInitiators.add(initiator);
+      source.hash = ''; // Fragments are not part of the network request.
+      this.requested.set(initiator, {session, owner, source:source.href, finish});
+      timer = setTimeout(() => finish(storage.fail('The browser did not confirm a native download start.', 'DOWNLOAD_START_UNCONFIRMED')), timeout);
+      try { initiator.downloadURL(source.href); }
+      catch (error) { finish(error); }
+    });
   }
   attach(session, owner) {
     this._alive(); this._owner(owner);
@@ -249,7 +283,32 @@ class DownloadManager extends EventEmitter {
       if (existing.identity !== owner) throw storage.fail('A native download Session cannot belong to two identities.');
       return;
     }
-    const listener = (_event, item) => this._start(item, owner);
+    const listener = (event, item, initiator) => {
+      if (!this.ownedInitiators.has(initiator)) return this._start(item, owner);
+      const prevent = () => {
+        if (typeof event?.preventDefault === 'function') event.preventDefault();
+        else item.cancel(); // Fixture adapters may supply only the native item.
+      };
+      const request = this.requested.get(initiator);
+      // Late, duplicate and foreign items from a dedicated carrier are not
+      // ordinary downloads and cannot quietly start writing after refusal.
+      if (!request || request.session !== session || request.owner !== owner) {
+        prevent(); return;
+      }
+      let original;
+      try {
+        original = new URL(item.getURLChain?.()?.[0] || item.getURL());
+        original.hash = '';
+      } catch { /* An unreadable URL is not proof of ownership. */ }
+      if (original?.href !== request.source) {
+        try { prevent(); }
+        finally { request.finish(storage.fail('The native download did not match the requested source.', 'DOWNLOAD_SOURCE_MISMATCH')); }
+        return;
+      }
+      const row = this._start(item, owner);
+      if (!row || row.data.terminal) request.finish(storage.fail('The native download could not prepare its save location.', 'DOWNLOAD_START_UNCONFIRMED'));
+      else request.finish(null, row.data.id);
+    };
     session.on('will-download', listener); this.sessions.set(session, {identity: owner, listener});
   }
   list(options = {}) {
@@ -326,6 +385,7 @@ class DownloadManager extends EventEmitter {
   }
   dispose() {
     if (this.disposed) return;
+    for (const request of this.requested.values()) request.finish(storage.fail('Downloads closed before native start completed.', 'DISPOSED'));
     for (const [session, entry] of this.sessions) session.removeListener('will-download', entry.listener);
     for (const row of this.records.values()) {
       this._settled(row, storage.fail('Downloads closed before native cancellation completed.', 'DISPOSED'));

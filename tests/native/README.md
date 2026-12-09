@@ -327,3 +327,16 @@ major candidate. It is retained for comparison rather than promoted without
 real navigation/extension/persistence compatibility evidence. Updating the 44
 pin addresses known upstream fixes; it is not a claim of native acceptance or
 complete browser security.
+
+### Extension download correlation fixture
+
+Run `node_modules/.bin/electron tests/native/extension-download-correlation.cjs`
+in an isolated desktop with `NOXVIOLA_DOWNLOAD_FIXTURE_ROOT` set to a fresh
+absolute test directory. The fixture starts the pinned runtime with sandboxed
+WebContents and two disposable identities, follows a loopback redirect, and
+checks that the native download event identifies its exact initiating
+WebContents. The test explicitly pins its own native save destination under
+the test directory and requires a completed native receipt, byte-identical
+output and no receipt in the second identity. It exercises the native
+DownloadManager but not approval-dialog automation, a shipped extension API,
+or a packaged extension's sidebar.

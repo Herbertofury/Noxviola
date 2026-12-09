@@ -211,7 +211,7 @@ class DownloadManager extends EventEmitter {
     if (row.item) this._refresh(row);
     this.changed();
   }
-  _start(item, owner) {
+  _start(item, owner, suggestedFilename) {
     if (this.disposed) return;
     const data = {id: crypto.randomUUID(), identity: owner, filename: 'download', url: '',
       startedAt: this._time(), received: 0, total: 0, state: 'choosing-location', terminal: false,
@@ -220,7 +220,7 @@ class DownloadManager extends EventEmitter {
     const row = {data, item, restored: false, persisted: null, listeners: null, waiters: new Set(), cancelRequested: false};
     this.records.set(data.id, row);
     try {
-      data.filename = filename(item.getFilename()); data.url = text(item.getURL(), 'Download URL');
+      data.filename = filename(suggestedFilename ?? item.getFilename()); data.url = text(item.getURL(), 'Download URL');
       data.total = integer(item.getTotalBytes(), 'Total bytes');
       // Electron restricts destination APIs to this synchronous callback.
       // Its own native chooser supplies the destination after user consent.
@@ -247,7 +247,7 @@ class DownloadManager extends EventEmitter {
   // Only a browser-owned, dedicated initiator may be given here by the host.
   // Electron's will-download event, not a URL lookup or a guessed ID, proves
   // which native item belongs to this request before handing back its receipt.
-  requestFrom(session, owner, initiator, url, {timeout = 10000} = {}) {
+  requestFrom(session, owner, initiator, url, {timeout = 10000, suggestedFilename, allowed = () => true} = {}) {
     this._alive(); this._owner(owner);
     if (this.sessions.get(session)?.identity !== owner || initiator?.session !== session ||
         initiator.isDestroyed?.() || typeof initiator.downloadURL !== 'function') {
@@ -258,6 +258,7 @@ class DownloadManager extends EventEmitter {
     if (typeof url !== 'string' || !['http:', 'https:'].includes(source.protocol) || source.username || source.password) {
       throw storage.fail('A web download URL without embedded credentials is required.');
     }
+    if (typeof allowed !== 'function' || !allowed()) throw storage.fail('The download grant is no longer active.', 'DOWNLOAD_REVOKED');
     if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 30000) throw storage.fail('Invalid download start timeout.');
     if (this.ownedInitiators.has(initiator)) throw storage.fail('This download source has already been used.', 'DOWNLOAD_SOURCE_USED');
     return new Promise((resolve, reject) => {
@@ -270,7 +271,7 @@ class DownloadManager extends EventEmitter {
       };
       this.ownedInitiators.add(initiator);
       source.hash = ''; // Fragments are not part of the network request.
-      this.requested.set(initiator, {session, owner, source:source.href, finish});
+      this.requested.set(initiator, {session, owner, source:source.href, finish, suggestedFilename, allowed});
       timer = setTimeout(() => finish(storage.fail('The browser did not confirm a native download start.', 'DOWNLOAD_START_UNCONFIRMED')), timeout);
       try { initiator.downloadURL(source.href); }
       catch (error) { finish(error); }
@@ -305,11 +306,20 @@ class DownloadManager extends EventEmitter {
         finally { request.finish(storage.fail('The native download did not match the requested source.', 'DOWNLOAD_SOURCE_MISMATCH')); }
         return;
       }
-      const row = this._start(item, owner);
+      if (!request.allowed()) {
+        try { prevent(); }
+        finally { request.finish(storage.fail('The download grant is no longer active.', 'DOWNLOAD_REVOKED')); }
+        return;
+      }
+      const row = this._start(item, owner, request.suggestedFilename);
       if (!row || row.data.terminal) request.finish(storage.fail('The native download could not prepare its save location.', 'DOWNLOAD_START_UNCONFIRMED'));
       else request.finish(null, row.data.id);
     };
     session.on('will-download', listener); this.sessions.set(session, {identity: owner, listener});
+  }
+  read(nativeId, owner) {
+    const row = this.records.get(nativeId);
+    return row?.data.identity === owner ? {...row.data} : undefined;
   }
   list(options = {}) {
     keys(options, ['identity'], 'Download query');

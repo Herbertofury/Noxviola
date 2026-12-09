@@ -112,6 +112,9 @@
     const manifest=nativeRuntime.getManifest?.();
     if(manifest?.sidebar_action)definitions.sidebarAction={methods:['getPanel','setPanel','getTitle','setTitle','open','close','toggle','isOpen'],events:[]};
     if(manifest?.permissions?.includes('sidePanel'))definitions.sidePanel={methods:['getOptions','setOptions','open','close','getPanelBehavior','setPanelBehavior'],events:[]};
+    if (manifest?.permissions?.includes('downloads') && typeof chrome.downloads?.download!=='function') {
+      definitions.downloads={methods:['download','search'],events:['onChanged']};
+    }
     const apis = {runtime};
     for (const [namespace,definition] of Object.entries(definitions)) {
       // Optional-grant mutation and its events have no synchronized native

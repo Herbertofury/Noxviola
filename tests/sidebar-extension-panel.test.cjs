@@ -4,7 +4,7 @@ const {manifestPanels,panelResource,panelURL,createSidebarExtensionPanel}=requir
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 const ids={personal:'a'.repeat(32),work:'b'.repeat(32)};
 function fixture({verify=async()=>Buffer.from('<p>Panel</p>')}={}) {
-  const views=[],events=[],external=[],sessions={personal:{identity:'personal'},work:{identity:'work'}},observers=new Set();
+  const views=[],events=[],external=[],local=[],sessions={personal:{identity:'personal'},work:{identity:'work'}},observers=new Set();
   const contexts=new Map(Object.entries(sessions).map(([identity,session])=>[identity,{id:'owned-extension',identity,session,runtimeId:ids[identity],epoch:'epoch-'+identity,
     name:'Synthetic sidebar',apiProfile:'chromium',permissions:{required:['sidePanel','storage']},manifest:{name:'Synthetic sidebar',side_panel:{default_path:'panel/index.html'},sidebar_action:{default_panel:'firefox.html',default_title:'Firefox sidebar'}}}]));
   const manager={
@@ -16,15 +16,15 @@ function fixture({verify=async()=>Buffer.from('<p>Panel</p>')}={}) {
   class View {
     constructor(options) {
       this.options=options;const wc=this.webContents=new EventEmitter();wc.id=100+views.length;wc.session=options.webPreferences.session;wc.destroyed=false;
-      wc.isDestroyed=()=>wc.destroyed;wc.loadURL=async url=>{wc.url=url;events.push(['load',wc.session.identity,url]);};wc.close=()=>{wc.destroyed=true;wc.emit('destroyed');};
+      wc.isDestroyed=()=>wc.destroyed;wc.getURL=()=>wc.url;wc.loadURL=async url=>{wc.url=url;events.push(['load',wc.session.identity,url]);};wc.close=()=>{wc.destroyed=true;wc.emit('destroyed');};
       wc.setWindowOpenHandler=fn=>{wc.popup=fn;};wc.focus=()=>assert.fail('Opening extension panels must not steal focus');views.push(this);
     }
     setBackgroundColor(){} setVisible(value){this.visible=value;}setBounds(value){this.bounds=value;}
   }
   const win={isDestroyed:()=>false,getContentSize:()=>[800,600],contentView:{addChildView:()=>{},removeChildView:()=>{}}};
-  const host=createSidebarExtensionPanel({WebContentsView:View,getWindow:()=>win,manager,onExternalOpen:value=>external.push(value)});
+  const host=createSidebarExtensionPanel({WebContentsView:View,getWindow:()=>win,manager,onExternalOpen:value=>external.push(value),onLocalOpen:value=>local.push(value)});
   const revoke=identity=>{contexts.delete(identity);for(const fn of observers)fn({kind:'revoked',id:'owned-extension',identity,runtimeId:ids[identity]});};
-  return {host,manager,contexts,views,events,external,revoke,observers};
+  return {host,manager,contexts,views,events,external,local,revoke,observers};
 }
 
 test('declarative Firefox and Chromium pages retain distinct semantics and permission requirements',()=>{
@@ -94,4 +94,41 @@ test('verification failure stays visible and retryable without executing an unve
   let bad=true;const f=fixture({verify:async()=>{if(bad)throw Error('private filesystem detail');return Buffer.from('verified');}});
   await assert.rejects(f.host.open({id:'owned-extension',identity:'personal'}),/private filesystem detail/);assert.equal(f.views.length,0);assert.match(f.host.state().error,/verified/);assert.doesNotMatch(f.host.state().error,/private/);
   bad=false;await f.host.reload();assert.equal(f.views.length,1);assert.equal(f.host.state().error,'');
+});
+
+test('a visible sidebar opens only verified own HTML after a native gesture, with no native popup',async()=>{
+  const f=fixture({verify:async(_c,resource)=>{if(resource==='missing.html')throw Error('not in inventory');}});
+  await f.host.open({id:'owned-extension',identity:'personal'});
+  const wc=f.views[0].webContents,origin='chrome-extension://'+ids.personal+'/';
+  const click=()=>wc.emit('before-mouse-event',{},{type:'mouseDown',button:'left'});
+  const open=url=>assert.deepEqual(wc.popup({url}),{action:'deny'});
+  open(origin+'workshop.html');await tick();assert.equal(f.local.length,0);
+  click();open('chrome-extension://'+ids.work+'/workshop.html');open(origin+'workshop.html?sourceTab=1#library');
+  await tick();assert.equal(f.local.length,1);
+  assert.equal(f.local[0].context.identity,'personal');
+  assert.equal(f.local[0].url,origin+'workshop.html?sourceTab=1#library');
+  open(origin+'another.html');await tick();assert.equal(f.local.length,1,'gesture is single use');
+  click();open(origin+'image.svg');await tick();assert.equal(f.local.length,1);
+  click();open(origin+'missing.html');await tick();assert.equal(f.local.length,1);
+  assert.match(f.host.state().error,/could not be verified/);
+  f.host.hide();click();open(origin+'workshop.html');await tick();assert.equal(f.local.length,1);
+});
+
+test('a hidden or revoked sidebar cannot open a page after an asynchronous package read',async()=>{
+  for(const stop of ['hide','show again','revoke']){
+    let finish;
+    const f=fixture({verify:(_c,resource)=>resource==='workshop.html'?new Promise(resolve=>{finish=resolve;}):Promise.resolve()});
+    await f.host.open({id:'owned-extension',identity:'personal'});
+    const wc=f.views[0].webContents;
+    wc.emit('before-input-event',{},{type:'keyDown',key:'Enter'});
+    wc.popup({url:'chrome-extension://'+ids.personal+'/workshop.html'});
+    assert.equal(typeof finish,'function');
+    if(stop==='revoke')f.revoke('personal');
+    else{
+      f.host.hide();
+      if(stop==='show again')await f.host.open({id:'owned-extension',identity:'personal'});
+    }
+    finish();await tick();
+    assert.equal(f.local.length,0);
+  }
 });

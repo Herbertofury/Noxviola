@@ -291,3 +291,22 @@ The hidden converter tab also yielded a valid 16×16 GIF covering the full
 1,200 ms fixture, including both color states. These show the local output
 handoff, not end-to-end adaptive-stream parity, live providers, Firefox
 behavior, or permission upgrades.
+
+### Opening another page in the same extension
+
+A visible extension sidebar can open a verified packaged HTML page in
+its enrolled browser identity after a native click or keyboard activation.
+Electron's raw popup remains denied. The host confirms the package resource
+and rechecks the visible panel, browser session, original document and
+enrollment before opening a normal browser tab. Hiding the panel, changing
+the selected panel, or revoking the extension invalidates the pending open.
+This does not add cross-extension navigation, arbitrary file access, or
+extra extension permissions.
+
+On packaged Windows Electron 45.5.0, the actual MediaForge sidebar's
+**Script Workshop** link had previously done nothing. The candidate opened
+Workshop from that same link in a disposable identity. Workshop refused
+the wrong expected count for a real Tampermonkey 5.5.1 JSON export, then
+restored both synthetic scripts as exact inactive originals. This is one
+tested extension flow, not general Chrome Web Store compatibility or a
+MediaForge release.

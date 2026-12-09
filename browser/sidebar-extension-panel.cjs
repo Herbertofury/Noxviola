@@ -51,7 +51,7 @@ function panelURL(runtimeId,address) {
   return result.href;
 }
 
-function createSidebarExtensionPanel({WebContentsView,getWindow,manager,onExternalOpen=()=>{},onInteraction=()=>{},onUserGesture=()=>{},onChange=()=>{}}) {
+function createSidebarExtensionPanel({WebContentsView,getWindow,manager,onExternalOpen=()=>{},onLocalOpen=()=>{},onInteraction=()=>{},onUserGesture=()=>{},onChange=()=>{}}) {
   if(typeof WebContentsView!=='function'||typeof getWindow!=='function'||!manager?.runtimeContext||!manager.runtimeContexts||!manager.readRuntimeResource||!manager.subscribeRuntime)
     throw new TypeError('A native view, browser window and canonical extension manager are required.');
   const entries=new Map();let current=null,visible=false,bounds=null,disposed=false;
@@ -107,6 +107,33 @@ function createSidebarExtensionPanel({WebContentsView,getWindow,manager,onExtern
     let parsed;try {parsed=new URL(url);}catch{return;}
     if(['https:','http:'].includes(parsed.protocol)&&!parsed.username&&!parsed.password)onExternalOpen({context:entry.context,url:parsed.href});
   }
+  function invalidateLocalOpen(entry){
+    if(!entry)return;
+    entry.localOpenUntil=0;
+    entry.localOpenRevision=(entry.localOpenRevision||0)+1;
+  }
+  async function openOwnedPage(entry,wc,url) {
+    // Keep Electron's native popup denied. Open only a verified HTML page
+    // from the visible panel's own current package and browser identity.
+    const revision=entry.localOpenRevision;
+    const active=()=>!disposed&&visible&&current===entry&&entries.get(entry.key)===entry&&
+      entry.localOpenRevision===revision&&!wc.isDestroyed()&&wc.session===entry.context.session&&live(entry.context);
+    if(!active()||entry.openingPage||!(performance.now()<entry.localOpenUntil))return;
+    const from=wc.getURL();
+    if(!sameOrigin(entry.context,from))return;
+    entry.localOpenUntil=0;
+    entry.openingPage=true;
+    try {
+      const target=new URL(url);
+      const local=target.pathname+target.search+target.hash,resource=panelResource(local);
+      if(!/\.html?$/i.test(resource))return;
+      const verified=panelURL(entry.context.runtimeId,local);
+      await manager.readRuntimeResource(entry.context,resource);
+      if(active()&&wc.getURL()===from)onLocalOpen({context:entry.context,url:verified});
+    }catch{
+      if(active()){entry.error='This extension page could not be verified or opened.';notify();}
+    }finally{entry.openingPage=false;}
+  }
   function makeView(entry) {
     const win=getWindow();if(!win||win.isDestroyed())fail('SIDEBAR_WINDOW','The browser window is unavailable.');
     requireLive(entry.context);
@@ -114,12 +141,24 @@ function createSidebarExtensionPanel({WebContentsView,getWindow,manager,onExtern
     const wc=view.webContents;
     if(wc.session!==entry.context.session){wc.close();fail('SIDEBAR_IDENTITY','The extension sidebar identity session could not be verified.');}
     entry.view=view;view.setBackgroundColor('#14101c');view.setVisible(false);win.contentView.addChildView(view);
-    wc.setWindowOpenHandler(({url})=>{if(entries.get(entry.key)===entry)external(entry,url);return {action:'deny'};});
+    wc.setWindowOpenHandler(({url})=>{
+      if(entries.get(entry.key)===entry){
+        if(sameOrigin(entry.context,url))void openOwnedPage(entry,wc,url);
+        else external(entry,url);
+      }
+      return {action:'deny'};
+    });
     for(const name of ['will-navigate','will-redirect'])wc.on(name,(event,url)=>{
       if(!live(entry.context)||!sameOrigin(entry.context,url)){event.preventDefault();external(entry,url);}
     });
-    wc.on('before-mouse-event',(_event,input)=>{if(input.type==='mouseDown'){onInteraction();if(live(entry.context))onUserGesture(entry.context);}});
-    wc.on('before-input-event',(_event,input)=>{if(input.type==='keyDown'){onInteraction();if(live(entry.context))onUserGesture(entry.context);}});
+    function userGesture(local) {
+      onInteraction();
+      if(!live(entry.context))return;
+      if(local&&current===entry&&visible)entry.localOpenUntil=performance.now()+1500;
+      onUserGesture(entry.context);
+    }
+    wc.on('before-mouse-event',(_event,input)=>{if(input.type==='mouseDown')userGesture(input.button==='left');});
+    wc.on('before-input-event',(_event,input)=>{if(input.type==='keyDown')userGesture(!input.isAutoRepeat&&['Enter',' '].includes(input.key));});
     const stillHere=()=>!disposed&&entries.get(entry.key)===entry&&live(entry.context);
     wc.on('did-start-loading',()=>{if(stillHere()){entry.loading=true;entry.error='';if(current===entry)notify();}});
     wc.on('did-stop-loading',()=>{if(stillHere()){entry.loading=false;if(current===entry)notify();}});
@@ -188,10 +227,13 @@ function createSidebarExtensionPanel({WebContentsView,getWindow,manager,onExtern
     if(entry&&entry.url!==url){releaseEntry(entry);entry=null;}
     if(!entry){entry={key,context,panel,scope,title:panel.title,url,view:null,started:false,pending:null,loading:false,error:''};entries.set(key,entry);}
     entry.title=panel.title;
-    if(current&&current!==entry&&current.view&&!current.view.webContents.isDestroyed())current.view.setVisible(false);
+    if(current&&current!==entry){
+      invalidateLocalOpen(current);
+      if(current.view&&!current.view.webContents.isDestroyed())current.view.setVisible(false);
+    }
     current=entry;visible=true;layout();notify();await start(entry);return snapshot();
   }
-  function hide(){if(disposed)return;visible=false;if(current?.view&&!current.view.webContents.isDestroyed())current.view.setVisible(false);notify();}
+  function hide(){if(disposed)return;visible=false;invalidateLocalOpen(current);if(current?.view&&!current.view.webContents.isDestroyed())current.view.setVisible(false);notify();}
   function release({id,identity,kind,scope}={}) {
     let released=false;for(const entry of [...entries.values()])if(entry.context.id===id&&entry.context.identity===identity&&(!kind||entry.panel.kind===kind)&&(!scope||entry.scope===scope))released=releaseEntry(entry)||released;
     return released;

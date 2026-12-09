@@ -11,7 +11,7 @@ const EVENT_CHANNEL = 'noxviola-extension:event';
 const PRELOAD = path.join(__dirname, 'extension-api.preload.cjs');
 const EVENTS = new Set(['tabs.onCreated','tabs.onUpdated','tabs.onRemoved','tabs.onActivated','tabs.onMoved',
   'windows.onCreated','windows.onRemoved','windows.onFocusChanged','windows.onBoundsChanged',
-  'cookies.onChanged','contextMenus.onClicked','action.onClicked','browserAction.onClicked',
+  'cookies.onChanged','downloads.onChanged','contextMenus.onClicked','action.onClicked','browserAction.onClicked',
   'bookmarks.onCreated','bookmarks.onChanged','bookmarks.onMoved','bookmarks.onRemoved','bookmarks.onChildrenReordered','history.onVisited','history.onVisitRemoved']);
 class ExtensionBridgeError extends Error {
   constructor(code, message) { super(message); this.name = 'ExtensionBridgeError'; this.code = code; }
@@ -109,6 +109,7 @@ class ExtensionBridge {
       this.icons.revoke(event.id,event.identity);
       this.activeGrants.delete(event.identity+'\0'+event.id);
       this.menus.revoke(event.id,event.identity);
+      this.host.downloads?.revoke(event);
       this.host.actionsChanged?.(event.identity);
     });
     this.unsubscribeHost = host.subscribe?.(event => this.hostEvent(event));
@@ -239,6 +240,18 @@ class ExtensionBridge {
       return context.allowFileAccess === true;
     }
     if (namespace === 'permissions') return this.permissions(context,name,args);
+    if (namespace === 'downloads' && this.host.downloads) {
+      this.permission(context,'downloads');
+      if(name==='download'&&typeof args[0]?.url==='string'&&args[0].url.startsWith('blob:')){
+        const contents=event.sender,frame=event.senderFrame,original=frame?.url;
+        const current=()=>event.type!=='service-worker'&&contents&&frame&&contents.mainFrame===frame&&
+          !contents.isDestroyed()&&!frame.detached&&frame.url===original&&extensionOrigin(original)===context.runtimeId;
+        if(!current())reject('DOWNLOAD_DOCUMENT_REQUIRED','Generated files require their own active extension document.');
+        return this.host.downloads.invoke(context,name,args,{contents,current});
+      }
+      if (name==='download' && !policy.hasHost(context,args[0]?.url)) reject('HOST_PERMISSION_REQUIRED','The download address is outside the extension’s approved site access.');
+      return this.host.downloads.invoke(context,name,args);
+    }
     if (namespace === 'cookies') { this.permission(context,'cookies'); return this.cookies(context,name,args); }
     if (namespace === 'bookmarks') { this.permission(context,'bookmarks'); return this.bookmarks(context,name,args); }
     if (namespace === 'history') { this.permission(context,'history'); return this.history(context,name,args); }
@@ -523,7 +536,7 @@ class ExtensionBridge {
   eventPermission(context,name) {
     if (!EVENTS.has(name)) reject('UNSUPPORTED_EVENT','This extension event is not implemented.');
     const namespace = name.split('.')[0];
-    if (['cookies','bookmarks','contextMenus','history'].includes(namespace)) this.permission(context,namespace);
+    if (['cookies','bookmarks','contextMenus','history','downloads'].includes(namespace)) this.permission(context,namespace);
     if (namespace === 'action' || namespace === 'browserAction') this.actionRecord(context);
   }
   eventSubscription(context,event,operation,name) {
@@ -610,6 +623,7 @@ class ExtensionBridge {
     this.ipcMain.removeHandler(CHANNEL); this.ipcMain.removeListener(MAP_CHANNEL,this.mapId); this.ipcMain.removeListener(SUBSCRIBE_CHANNEL,this.subscribe);
     this.unsubscribeManager?.(); this.unsubscribeHost?.(); this.unsubscribeBookmarks?.(); this.unsubscribeHistory?.();
     for (const [session,state] of this.sessions) this.detachSession(session,state);
+    this.host.downloads?.dispose();
     this.listeners.clear(); this.actions.clear(); this.activeGrants.clear(); this.menus.owners.clear();this.icons.clear();
   }
 }

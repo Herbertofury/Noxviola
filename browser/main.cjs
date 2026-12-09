@@ -18,6 +18,7 @@ const storage = require('./storage.cjs');
 const {SessionWriter} = require('./session-writer.cjs');
 const paneLayout=require('./pane-layout.cjs');
 const {DownloadManager} = require('./downloads.cjs');
+const {ExtensionDownloads} = require('./extension-downloads.cjs');
 const {ExtensionManager} = require('./extensions.cjs');
 const {createExtensionLoader} = require('./extension-runtime.cjs');
 const {createIdentitySessionResolver} = require('./session-path.cjs');
@@ -537,8 +538,19 @@ function extensionHost() {
     for(const key of booleans)if(value[key]!==undefined&&typeof value[key]!=='boolean')throw new Error(`${key} must be a boolean.`);
     return value;
   }
+  const extensionDownloads = new ExtensionDownloads({
+    manager:downloads,
+    current:context=>extensions.runtimeContext(context.session,context.runtimeId)?.epoch===context.epoch,
+    emit:(context,name,args)=>extensionBridge?.emitTo(context,name,args),
+    createSource:partition=>{
+      const view=new WebContentsView({webPreferences:{session:partition,sandbox:true,contextIsolation:true,nodeIntegration:false,webSecurity:true}});
+      const contents=view.webContents;
+      return {contents,close:()=>{if(!contents.isDestroyed())contents.close();}};
+    },
+  });
   return {
     sidebar:sidebarExtensionAPI,
+    downloads:extensionDownloads,
     messageSource:nativeId=>{
       const contents=webContents.fromId(nativeId);
       if(!contents||contents.isDestroyed())return null;

@@ -19,7 +19,7 @@ const APP_FILES = [
   'browser/player-audio.cjs', 'browser/gx-mods.cjs', 'browser/gx-mod-format.cjs', 'browser/gx-mod-audio.js', 'browser/gx-mod-icons.js', 'browser/assets/lottie-light.min.js', 'browser/assets/lottie-LICENSE.md', 'browser/gx-snapshot-editor.js', 'browser/gx-web-styles.cjs',
   'browser/capabilities.json', 'browser/state.cjs', 'browser/favicons.cjs', 'browser/find-session.cjs',
   'browser/storage.cjs', 'browser/session-writer.cjs', 'browser/session-path.cjs',
-  'browser/permissions.cjs', 'browser/downloads.cjs', 'browser/extensions.cjs', 'browser/extension-runtime.cjs',
+  'browser/permissions.cjs', 'browser/downloads.cjs', 'browser/extension-downloads.cjs', 'browser/extensions.cjs', 'browser/extension-runtime.cjs',
   'browser/extension-api.preload.cjs', 'browser/extension-bridge.cjs', 'browser/extension-policy.cjs',
   'browser/extension-menus.cjs', 'browser/extension-icons.cjs', 'browser/extension-adapter-LICENSE.txt', 'browser/extension-browser-polyfill-LICENSE.txt',
   'browser/preferences.cjs', 'browser/resources.cjs', 'browser/spellcheck.cjs', 'browser/service-store.cjs',

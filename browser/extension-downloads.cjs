@@ -32,6 +32,7 @@ function snapshot(row,id,url) {
   const state = row.state==='completed'?'complete':row.terminal?'interrupted':'in_progress';
   return {
     id,state,url,filename:row.path,bytesReceived:row.received,totalBytes:row.total,
+    ...(state==='complete'?{fileSize:row.received}:{}),
     ...(state==='interrupted'?{error:row.state==='cancelled'?'USER_CANCELED':'FILE_FAILED'}:{}),
   };
 }
@@ -80,7 +81,7 @@ class ExtensionDownloads {
       if(row.source){try{this.manager.action(row.nativeId,'cancel');}catch{} this.release(row);}
     }
   }
-  async invoke(context,method,args) {
+  async invoke(context,method,args,documentSource) {
     if(this.closed||!this.current(context))throw new Error('This extension download grant is no longer active.');
     if(args.length!==1)throw new Error('One download argument is required.');
     const scope=this.scope(context);
@@ -93,7 +94,12 @@ class ExtensionDownloads {
     }
     if(method!=='download')throw new Error('Unsupported extension download API.');
     const details=options(args[0],['url','filename','saveAs','conflictAction']);
-    const url=http(details.url),name=suggestion(details.filename);
+    const generated=typeof details.url==='string'&&details.url.startsWith('blob:');
+    const generatedMatch=generated&&/^blob:chrome-extension:\/\/([a-p]{32})\/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.exec(details.url);
+    if(generated&&(!documentSource?.current()||generatedMatch?.[1]!==context.runtimeId)){
+      throw new Error('Generated files must belong to the live extension document that created them.');
+    }
+    const url=generated?details.url:http(details.url),name=suggestion(details.filename);
     if(details.saveAs!==undefined&&typeof details.saveAs!=='boolean')throw new Error('saveAs must be true or false.');
     if(details.conflictAction!==undefined&&details.conflictAction!=='uniquify')throw new Error('This host does not support automatic file replacement.');
     let count=scope.pending.size;
@@ -107,11 +113,11 @@ class ExtensionDownloads {
     const id=++this.next;
     let source;
     try{
-      source=this.createSource(context.session);
+      source=generated?{contents:documentSource.contents,close:()=>{}}:this.createSource(context.session);
       scope.pending.add(source);
       const ownedSource=source;
       const nativeId=await this.manager.requestFrom(context.session,context.identity,source.contents,url,{
-        suggestedFilename:name,allowed:()=>!this.closed&&this.current(context)&&this.scopes.get(this.key(context))===scope,
+        suggestedFilename:name,generated,allowed:()=>!this.closed&&this.current(context)&&this.scopes.get(this.key(context))===scope&&(!generated||documentSource.current()),
       }).finally(()=>scope.pending.delete(ownedSource));
       if(!this.current(context)||this.scopes.get(this.key(context))!==scope){
         try{this.manager.action(nativeId,'cancel');}catch{}

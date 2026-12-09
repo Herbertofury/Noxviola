@@ -242,6 +242,13 @@ class ExtensionBridge {
     if (namespace === 'permissions') return this.permissions(context,name,args);
     if (namespace === 'downloads' && this.host.downloads) {
       this.permission(context,'downloads');
+      if(name==='download'&&typeof args[0]?.url==='string'&&args[0].url.startsWith('blob:')){
+        const contents=event.sender,frame=event.senderFrame,original=frame?.url;
+        const current=()=>event.type!=='service-worker'&&contents&&frame&&contents.mainFrame===frame&&
+          !contents.isDestroyed()&&!frame.detached&&frame.url===original&&extensionOrigin(original)===context.runtimeId;
+        if(!current())reject('DOWNLOAD_DOCUMENT_REQUIRED','Generated files require their own active extension document.');
+        return this.host.downloads.invoke(context,name,args,{contents,current});
+      }
       if (name==='download' && !policy.hasHost(context,args[0]?.url)) reject('HOST_PERMISSION_REQUIRED','The download address is outside the extension’s approved site access.');
       return this.host.downloads.invoke(context,name,args);
     }

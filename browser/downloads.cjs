@@ -62,7 +62,7 @@ class DownloadManager extends EventEmitter {
     this.directory = directory; this.reveal = reveal; this.getIdentities = getIdentities; this.now = now;
     this.store = file === undefined ? null : new DownloadStore(file);
     this.records = new Map(); this.sessions = new Map(); this.pending = new Set();
-    this.requested = new Map(); this.ownedInitiators = new WeakSet();
+    this.requested = new Map(); this.ownedInitiators = new WeakSet(); this.retiredGenerated = new WeakMap();
     this.queued = false; this.disposed = false; this.lastStatus = null;
     this.status = this.store ? 'unopened' : 'memory'; this.error = null;
   }
@@ -247,7 +247,7 @@ class DownloadManager extends EventEmitter {
   // Only a browser-owned, dedicated initiator may be given here by the host.
   // Electron's will-download event, not a URL lookup or a guessed ID, proves
   // which native item belongs to this request before handing back its receipt.
-  requestFrom(session, owner, initiator, url, {timeout = 10000, suggestedFilename, allowed = () => true} = {}) {
+  requestFrom(session, owner, initiator, url, {timeout = 10000, suggestedFilename, allowed = () => true, generated = false} = {}) {
     this._alive(); this._owner(owner);
     if (this.sessions.get(session)?.identity !== owner || initiator?.session !== session ||
         initiator.isDestroyed?.() || typeof initiator.downloadURL !== 'function') {
@@ -255,12 +255,16 @@ class DownloadManager extends EventEmitter {
     }
     let source;
     try { source = new URL(url); } catch { throw storage.fail('A web download URL is required.'); }
-    if (typeof url !== 'string' || !['http:', 'https:'].includes(source.protocol) || source.username || source.password) {
-      throw storage.fail('A web download URL without embedded credentials is required.');
+    const local=generated&&/^blob:chrome-extension:\/\/[a-p]{32}\/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(url);
+    if (typeof url !== 'string' || (!local&&(generated||!['http:', 'https:'].includes(source.protocol)||source.username||source.password))) {
+      throw storage.fail(generated?'The generated extension URL is not supported.':'A web download URL without embedded credentials is required.');
     }
     if (typeof allowed !== 'function' || !allowed()) throw storage.fail('The download grant is no longer active.', 'DOWNLOAD_REVOKED');
     if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 30000) throw storage.fail('Invalid download start timeout.');
     if (this.ownedInitiators.has(initiator)) throw storage.fail('This download source has already been used.', 'DOWNLOAD_SOURCE_USED');
+    if (this.requested.has(initiator)) throw storage.fail('This download source is already in use.', 'DOWNLOAD_SOURCE_USED');
+    const retired=generated&&this.retiredGenerated.get(initiator);
+    if(retired&&(retired.size>=8||retired.has(source.href)))throw storage.fail('A previous export has not been confirmed. Reopen the extension before retrying.', 'DOWNLOAD_START_UNCONFIRMED');
     return new Promise((resolve, reject) => {
       let timer, finished = false;
       const finish = (error, value) => {
@@ -269,10 +273,16 @@ class DownloadManager extends EventEmitter {
         this.requested.delete(initiator);
         if (error) reject(error); else resolve(value);
       };
-      this.ownedInitiators.add(initiator);
+      if(!generated)this.ownedInitiators.add(initiator);
       source.hash = ''; // Fragments are not part of the network request.
-      this.requested.set(initiator, {session, owner, source:source.href, finish, suggestedFilename, allowed});
-      timer = setTimeout(() => finish(storage.fail('The browser did not confirm a native download start.', 'DOWNLOAD_START_UNCONFIRMED')), timeout);
+      this.requested.set(initiator, {session, owner, source:source.href, finish, suggestedFilename, allowed, generated});
+      timer = setTimeout(() => {
+        if(generated){
+          const issued=this.retiredGenerated.get(initiator)||new Set();
+          issued.add(source.href);this.retiredGenerated.set(initiator,issued);
+        }
+        finish(storage.fail('The browser did not confirm a native download start.', 'DOWNLOAD_START_UNCONFIRMED'));
+      }, timeout);
       try { initiator.downloadURL(source.href); }
       catch (error) { finish(error); }
     });
@@ -285,22 +295,29 @@ class DownloadManager extends EventEmitter {
       return;
     }
     const listener = (event, item, initiator) => {
-      if (!this.ownedInitiators.has(initiator)) return this._start(item, owner);
+      const dedicated=this.ownedInitiators.has(initiator);
+      const request = this.requested.get(initiator), retired=this.retiredGenerated.get(initiator);
+      if (!dedicated&&!request&&!retired?.size) return this._start(item, owner);
       const prevent = () => {
         if (typeof event?.preventDefault === 'function') event.preventDefault();
         else item.cancel(); // Fixture adapters may supply only the native item.
       };
-      const request = this.requested.get(initiator);
-      // Late, duplicate and foreign items from a dedicated carrier are not
-      // ordinary downloads and cannot quietly start writing after refusal.
-      if (!request || request.session !== session || request.owner !== owner) {
-        prevent(); return;
-      }
       let original;
       try {
         original = new URL(item.getURLChain?.()?.[0] || item.getURL());
         original.hash = '';
       } catch { /* An unreadable URL is not proof of ownership. */ }
+      if(!dedicated){
+        if(retired?.delete(original?.href)){prevent();return;}
+        // The authenticated document can also start ordinary downloads. Never
+        // intercept one merely because it shares its WebContents or Session.
+        if(!request?.generated||original?.href!==request.source)return this._start(item,owner);
+      }
+      // Late, duplicate and foreign items from a dedicated carrier are not
+      // ordinary downloads and cannot quietly start writing after refusal.
+      if (!request || request.session !== session || request.owner !== owner) {
+        prevent(); return;
+      }
       if (original?.href !== request.source) {
         try { prevent(); }
         finally { request.finish(storage.fail('The native download did not match the requested source.', 'DOWNLOAD_SOURCE_MISMATCH')); }

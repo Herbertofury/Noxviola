@@ -59,3 +59,24 @@ test('input refusal does not create a native source or pretend to support automa
   await assert.rejects(f.adapter.invoke(a,'search',[{}]),/owned download ID/);
   f.adapter.dispose();
 });
+
+test('generated exports require a live own extension document and reuse that initiator',async()=>{
+  const f=fixture(), a=f.context('one','own-extension'), own='a'.repeat(32);
+  const source={session:a.session};let current=true;
+  const documentSource={contents:source,current:()=>current};
+  a.runtimeId=own;
+  const url='blob:chrome-extension://'+own+'/8426ae86-606e-4da6-9355-1fd71e4dfab2';
+  await assert.rejects(f.adapter.invoke(a,'download',[{url}]),/live extension document/);
+  await assert.rejects(f.adapter.invoke(a,'download',[{url:url.replace(own,'b'.repeat(32))}],documentSource),/live extension document/);
+  const id=await f.adapter.invoke(a,'download',[{url}],documentSource);
+  assert.equal(f.sources.length,0);
+  assert.equal(f.nativeCalls.length,1);
+  assert.equal(f.nativeCalls[0].options.generated,true);
+  const row=f.rows.get(f.nativeCalls[0].id);
+  Object.assign(row,{state:'completed',terminal:true,received:5});
+  f.manager.emit('change');
+  assert.equal((await f.adapter.invoke(a,'search',[{id}]))[0].fileSize,5);
+  current=false;
+  await assert.rejects(f.adapter.invoke(a,'download',[{url}],documentSource),/live extension document/);
+  f.adapter.dispose();
+});

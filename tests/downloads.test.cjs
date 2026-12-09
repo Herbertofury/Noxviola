@@ -101,3 +101,27 @@ test('wrong identity, unsupported sources, timeout and mismatched native items f
   manager.dispose();
   await assert.rejects(finishing,{code:'DISPOSED'});
 });
+
+test('a generated save uses only its matching native event and preserves ordinary document downloads', async () => {
+  const session=new EventEmitter(), manager=new DownloadManager({directory:'/tmp',reveal:()=>{}});
+  manager.attach(session,'personal');
+  const blob='blob:chrome-extension://'+ 'a'.repeat(32)+'/8426ae86-606e-4da6-9355-1fd71e4dfab2';
+  const initiator={session,downloadURL:url=>assert.equal(url,blob)};
+  const completion=manager.requestFrom(session,'personal',initiator,blob,{generated:true});
+  const ordinary=new Item();session.emit('will-download',{},ordinary,initiator);
+  assert.equal(manager.list().length,1);
+  const item=new Item();item.getURL=()=>blob;
+  session.emit('will-download',{},item,initiator);
+  const id=await completion;
+  assert.equal(manager.read(id,'personal').url,blob);
+  assert.equal(manager.read(id,'other'),undefined);
+  let allowed=true;
+  const another=manager.requestFrom(session,'personal',initiator,blob,{generated:true,allowed:()=>allowed});
+  allowed=false;
+  const revoked=new Item();revoked.getURL=()=>blob;
+  session.emit('will-download',{},revoked,initiator);
+  await assert.rejects(another,{code:'DOWNLOAD_REVOKED'});
+  assert.equal(revoked.state,'cancelled');
+  assert.equal(manager.list().length,2);
+  manager.dispose();
+});

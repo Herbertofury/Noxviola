@@ -8,7 +8,7 @@ const {webcrypto,createHash} = require('node:crypto');
 const source = fs.readFileSync(require.resolve('../browser/extension-api.preload.cjs'),'utf8');
 const EXT = 'a'.repeat(32);
 function nativeEvent() { const listeners = new Set();return {addListener:fn=>listeners.add(fn),removeListener:fn=>listeners.delete(fn),hasListener:fn=>listeners.has(fn),emit(...args){return [...listeners].map(fn=>fn(...args));}}; }
-function fixture({address='chrome-extension://'+EXT+'/popup.html',contextIsolated=true,hasDocument=true,nativeExtension,invoke=async()=>({ok:true,value:undefined}),subscribe=()=>({ok:true}),map}={}) {
+function fixture({address='chrome-extension://'+EXT+'/popup.html',contextIsolated=true,hasDocument=true,hasPreloadLocation=true,permissions=['tabs','contextMenus'],nativeExtension,invoke=async()=>({ok:true,value:undefined}),subscribe=()=>({ok:true}),map}={}) {
   const calls=[], mappings=[], subscriptions=[], nativeCalls=[], errors=[], contextBridgeCalls=[];
   const ipcRenderer=Object.assign(new EventEmitter(),{invoke:async(method,...args)=>{calls.push([method,...args]);return invoke(...args);},sendSync:(channel,direction,id)=>{
     if(channel==='noxviola-extension:subscription'){subscriptions.push([direction,id]);return subscribe(direction,id);}
@@ -18,14 +18,14 @@ function fixture({address='chrome-extension://'+EXT+'/popup.html',contextIsolate
     if(direction==='messageSender')return {ok:true,value:{kind:'tab',id:id.nativeId-100}};
     return id===11?{ok:false,error:{message:'No native context'}}:{ok:true,value:direction==='nativeId'?id+100:id-100};
   }});
-  const nativeRuntime={id:EXT,getManifest:()=>({permissions:['tabs','contextMenus']}),onMessage:nativeEvent(),onConnect:nativeEvent(),getURL:value=>'chrome-extension://'+EXT+'/'+value};
+  const nativeRuntime={id:EXT,getManifest:()=>({permissions}),onMessage:nativeEvent(),onConnect:nativeEvent(),getURL:value=>'chrome-extension://'+EXT+'/'+value};
   const nativePort={name:'real-port',sender:{tab:{id:110,url:'https://allowed.test/'}},postMessage:value=>nativeCalls.push(['port.postMessage',value]),disconnect:()=>nativeCalls.push(['port.disconnect']),onMessage:nativeEvent(),onDisconnect:nativeEvent()};
   const main=vm.createContext({crypto:webcrypto,chrome:{runtime:nativeRuntime,tabs:{sendMessage:(...args)=>{nativeCalls.push(['sendMessage',...args]);if(typeof args.at(-1)==='function'){args.at(-1)('native reply');return;}return Promise.resolve('native reply');},executeScript:(id,details,callback)=>{nativeCalls.push(['tabs.executeScript',id,details]);callback(['actual native result']);},connect:(...args)=>{nativeCalls.push(['connect',...args]);return nativePort;}},scripting:{executeScript:details=>{nativeCalls.push(['executeScript',details]);return Promise.resolve([{result:true}]);}}},console:{error:error=>errors.push(error.message),log(){},warn(){}}});
   if(nativeExtension)main.chrome.extension=nativeExtension;
   main.location={href:address};main.URL=URL;if(hasDocument)main.document={baseURI:address};
   let required=0;
   const contextBridge={exposeInMainWorld:(key,value)=>{assert.equal(contextIsolated,true,'Native contextBridge rejects non-isolated contexts.');contextBridgeCalls.push('expose');Object.defineProperty(main,key,{value,configurable:true});},executeInMainWorld:({func})=>{assert.equal(contextIsolated,true);contextBridgeCalls.push('execute');return vm.runInContext('('+func.toString()+')()',main);}};
-  const executionContext=contextIsolated?vm.createContext({location:{href:address},console:main.console}):main;
+  const executionContext=contextIsolated?vm.createContext({...(hasPreloadLocation?{location:{href:address}}:{}),console:main.console}):main;
   // Electron passes require/process into its sandboxed preload wrapper. With
   // native background pages, that wrapper shares the extension's main world.
   const execute=vm.runInContext('(function(require,process){'+source+'\n})',executionContext);
@@ -46,6 +46,20 @@ test('actual preload exposes no transport or added APIs in ordinary website docu
     const f=fixture({address:'https://example.test/',contextIsolated});
     assert.equal(f.required,0);assert.equal(f.main.__noxviolaExtensionHost,undefined);assert.equal(f.chrome.cookies,undefined);
   }
+});
+test('sandboxed worker realm exposes only approved download APIs using its native main-world URL',async()=>{
+  const options={hasDocument:false,hasPreloadLocation:false};
+  const authorized=fixture({...options,permissions:['downloads'],invoke:async method=>({ok:true,value:method==='downloads.download'?12:[]})});
+  assert.equal(await authorized.chrome.downloads.download({url:'https://example.test/media'}),12);
+  assert.equal(typeof authorized.chrome.downloads.onChanged.addListener,'function');
+  assert.equal(authorized.chrome.downloads.erase,undefined);
+  assert.deepEqual(authorized.mappings,[]);
+  assert.equal(authorized.main.__noxviolaExtensionHost,undefined);
+  const restricted=fixture(options);
+  assert.equal(restricted.chrome.downloads,undefined);
+  const website=fixture({...options,address:'https://example.test/',permissions:['downloads']});
+  assert.equal(website.chrome.downloads,undefined);
+  assert.deepEqual(website.contextBridgeCalls,['execute']);
 });
 test('permission queries expose real callback and Mozilla Promise results without fabricated grant events',async()=>{
   for(const contextIsolated of [true,false]){

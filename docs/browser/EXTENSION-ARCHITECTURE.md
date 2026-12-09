@@ -244,3 +244,28 @@ The causal background-context repair subsequently passed the generated source-ru
 **The generated native icon workflow passed on Windows and Linux at `3253be620fb8065a59e7be84ee2027e4a6993a19`, [run 43778455094](https://github.com/Herbertofury/Noxviola/actions/runs/43778455094).** The fixture explicitly selects the Firefox behavior profile in the real reviewed installation UI and verifies six one-shot, acknowledged toolbar states: manifest PNG, path-map PNG, global real ImageData, tab ImageData, tab reset and global reset. Each requires actual image state and pixel observation before the fixture advances; a deadline is a failure, never a retry or success substitute. Full-document profile reset has portable and actual main-event integration coverage; this six-stage image fixture does not independently certify all Firefox navigation/window behavior. The pinned upstream [extension corpus](EXTENSION-CORPUS.md) remains partial: the initial permissions failure and later native-sync failure above are preserved, and no complete unchanged Dark Reader workflow has passed yet. MV3 worker lifecycle/wake semantics, complete API unions, trusted marketplace updates and optional-grant changes remain required P1 work. No universal compatibility or whole-browser performance advantage is claimed.
 
 There are no adapter polling tasks, keepalive workers or per-query native view creation. Admission caches are tied to verified runtime epochs and ID translations use existing metadata. These properties avoid unnecessary work; they are not a measured speedup. End-to-end resource, network, packaged-executable and owner-device acceptance remain separately recorded gates.
+
+### Limited native downloads candidate
+
+An enrolled extension that declares downloads and has host access can request
+an HTTP(S) download from its browser identity. The existing browser download
+manager owns the real native save dialog, including when the extension passes
+`saveAs:false`; this candidate never chooses a path or overwrites automatically.
+A relative filename contributes only its leaf to the native suggestion. The
+extension can query its own live receipt by numeric ID and subscribe to actual
+state changes. General history search, persistence of extension IDs across
+restart, automatic subfolders, extension-selected overwrite, and blob/data
+downloads are not supported by this slice. Ordinary browser downloads keep
+their original path.
+
+The Windows Electron 45.5.0 candidate at runtime revision
+`4f741f9` was packaged and launched in a disposable desktop. The unchanged
+MediaForge WorkshopTest ZIP from
+[MediaForge PR #164](https://github.com/Herbertofury/MediaForge/pull/164)
+was selected in the native chooser and admitted only to one synthetic identity.
+The sidebar discovered a loopback SVG, used its own Download action, and
+reported Saved after the native chooser wrote all 120 original bytes. A
+second attempt canceled in the native dialog, showed a retryable cancellation,
+and wrote no additional file. The second clean identity had no extension
+panel. This is a direct-download slice, not complete Chrome parity, retention
+across restart, or MediaForge Workshop release acceptance.

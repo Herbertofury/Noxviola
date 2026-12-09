@@ -245,7 +245,7 @@ The causal background-context repair subsequently passed the generated source-ru
 
 There are no adapter polling tasks, keepalive workers or per-query native view creation. Admission caches are tied to verified runtime epochs and ID translations use existing metadata. These properties avoid unnecessary work; they are not a measured speedup. End-to-end resource, network, packaged-executable and owner-device acceptance remain separately recorded gates.
 
-### Limited native downloads candidate
+### Direct-download baseline
 
 An enrolled extension that declares downloads and has host access can request
 an HTTP(S) download from its browser identity. The existing browser download
@@ -269,3 +269,25 @@ second attempt canceled in the native dialog, showed a retryable cancellation,
 and wrote no additional file. The second clean identity had no extension
 panel. This is a direct-download slice, not complete Chrome parity, retention
 across restart, or MediaForge Workshop release acceptance.
+
+### Generated files from authenticated extension documents
+
+The next slice accepts a Chromium object URL from a live, authenticated
+top-level extension document whose runtime ID matches the URL. The existing
+native initiating document resolves the Blob and owns the native save action;
+service workers, foreign-extension Blob URLs, data URLs and arbitrary paths
+are not admitted by this path. The host matches the native item, never tries
+session-wide Blob resolution, and retains the same per-extension receipt
+and native save prompt as direct downloads. It reports the completed native
+byte count; it does not erase history or synchronously read an arbitrary path.
+
+In the packaged Windows Electron 45.5.0 build at `ffe06be`, a real
+MediaForge sidebar generated and saved selected-media JSON, whose bytes on disk
+matched the actual generated Blob. Native cancellation left no additional file;
+retry wrote one correct output. A hidden worker tab exported a mixed ZIP whose
+SVG and WebM entries both passed CRC and original-byte comparison after
+[the compositor-independent MediaForge fallback fix](https://github.com/Herbertofury/MediaForge/pull/168).
+The hidden converter tab also yielded a valid 16×16 GIF covering the full
+1,200 ms fixture, including both color states. These show the local output
+handoff, not end-to-end adaptive-stream parity, live providers, Firefox
+behavior, or permission upgrades.

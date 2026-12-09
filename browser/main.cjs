@@ -1215,6 +1215,10 @@ async function start() {
   extensions = new ExtensionManager({directory:path.join(dataDirectory,'extensions'),getSession:identitySession,getIdentities:() => profiles.map(profile => profile.id),loadExtension:createExtensionLoader({app,webContents})});
   sidebarExtension=createSidebarExtensionPanel({WebContentsView,getWindow:()=>win,manager:extensions,onInteraction:cancelSidebarDismiss,
     onExternalOpen:({url,context})=>{if(currentIdentity===context.identity)eventAction(()=>newTab(url,context.identity));},
+    onLocalOpen:({url,context})=>{
+      if(!closing&&currentIdentity===context.identity&&authorizedExtensionURL(context.identity,url))
+        eventAction(()=>newTab(url,context.identity,null,tabs.length,{extension:true}));
+    },
     onUserGesture:context=>{if(currentIdentity===context.identity)sidebarExtensionAPI.grantGesture(context);},
     onChange:value=>{if(!value.identity||value.identity===currentIdentity)send('sidebar-extension-state',value);}});
   sidebarExtensionAPI=createSidebarExtensionAPI({manager:extensions,panelHost:sidebarExtension,

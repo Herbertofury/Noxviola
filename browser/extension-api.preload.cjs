@@ -4,8 +4,17 @@
 // removes caller-selected principals, success-shaped stubs and swallowed errors.
 // Registration also filters chrome-extension URLs in the native Session API.
 (() => {
-  if (typeof location === 'undefined' || !/^chrome-extension:\/\/[a-p]{32}\//.test(location.href)) return;
+  if (typeof location !== 'undefined' && !/^chrome-extension:\/\/[a-p]{32}\//.test(location.href)) return;
   const {contextBridge,ipcRenderer} = require('electron');
+  // The sandboxed service-worker preload realm has no location of its own.
+  // Obtain the URL from its native main world; the main process independently
+  // authenticates the registered worker/session before serving any request.
+  let address = typeof location === 'undefined' ? undefined : location.href;
+  if (!address && typeof contextBridge?.executeInMainWorld === 'function') {
+    try { address = contextBridge.executeInMainWorld({func:()=>globalThis.location?.href}); }
+    catch { return; }
+  }
+  if (typeof address !== 'string' || !/^chrome-extension:\/\/[a-p]{32}\//.test(address)) return;
   const invokeChannel = 'noxviola-extension:invoke', eventChannel = 'noxviola-extension:event', mapChannel = 'noxviola-extension:tab-id', subscriptionChannel = 'noxviola-extension:subscription';
   const callbacks = new Map();
   ipcRenderer.on(eventChannel,(_event,name,...args) => { for (const callback of [...(callbacks.get(name) || [])]) callback(...args); });

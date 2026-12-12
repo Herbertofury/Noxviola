@@ -1,0 +1,35 @@
+name: Browser SDK preflight
+on:
+  pull_request:
+    paths: ['tools/check_browser_sdk.py', 'tests/test_browser_sdk.py', 'docs/sdk/host-v1.json', '.github/workflows/browser-sdk.yml']
+  push:
+    branches: [main]
+    paths: ['tools/check_browser_sdk.py', 'tests/test_browser_sdk.py', 'docs/sdk/host-v1.json', '.github/workflows/browser-sdk.yml']
+permissions:
+  contents: read
+jobs:
+  check-host:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13'
+      - run: python -B -m unittest discover -s tests -p test_browser_sdk.py
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Herbertofury/Noxviola
+          ref: 1839a90d42a20731469970e4b3de0bb4792db7b9
+          path: sdk
+          sparse-checkout: native/core
+          persist-credentials: false
+      - name: Verify the exact source and upstream branch before building
+        run: python tools/check_browser_sdk.py --source sdk --check-upstream --require request-roundtrip --json
+      - run: cargo test --locked --manifest-path sdk/native/core/Cargo.toml
+      - run: cargo clippy --locked --manifest-path sdk/native/core/Cargo.toml --all-targets -- -D warnings

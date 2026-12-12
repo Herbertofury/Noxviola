@@ -1,0 +1,17 @@
+{
+  "schema": "noxviola.process-host.v1",
+  "owner": "Herbertofury/Noxviola",
+  "source_ref": "refs/heads/integration/shared-browser-host-20261130",
+  "source_revision": "1839a90d42a20731469970e4b3de0bb4792db7b9",
+  "core_tree": "50e8a5a5c6caff8f55e3f7d6fb7cdfd49ac84728",
+  "crate": "noxviola-core",
+  "crate_version": "0.1.0",
+  "license": "GPL-3.0-only",
+  "protocol": 1,
+  "verified_contracts": [
+    "request-roundtrip",
+    "profile-namespace",
+    "input-budget"
+  ],
+  "runtime_qualified": false
+}

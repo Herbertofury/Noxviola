@@ -1,5 +1,13 @@
 # Repository instructions
 
+## Picking the right browser source
+
+The default branch carries the shared contract and its release checks. It is **not** a shipping browser build. For reusable process-host work use [the pinned shared host](docs/sdk/host-v1.json); for the Rust reader use the current authorized native source and its own acceptance receipts. Keep the older Electron line as a compatibility reference, not proof that the reader can run an extension, login flow or dynamic site. A local candidate, a shared SDK commit and a released renderer are different things.
+
+From this checkout, run `python tools/check_browser_sdk.py --json` to see the qualified contracts. For adoption, [check the actual upstream tree, consumer manifest and dependency lock](docs/wiki/Browser-SDK.md) before advancing a pin. Never open a user's browser or copy a profile for that check. Use the CLI first, then real supported runtime tests for claims the CLI cannot prove. When a command is missing, use the [CLI-Anything method](https://github.com/Herbertofury/Athena/blob/main/guidance/CLI_FIRST_EXECUTION.md) on the real backend rather than desktop clicks.
+
+Run `python -B -m unittest discover -s tests -p test_browser_sdk.py` here. In the pinned SDK checkout, run `cargo test --locked --manifest-path native/core/Cargo.toml` and strict Clippy. Keep the [Wiki walkthrough](docs/wiki/Browser-SDK.md) current and verify the actual published page. Follow [Athena closeout](https://github.com/Herbertofury/Athena/blob/main/guidance/WIKI_CLOSEOUT.md): account for Fast Anything, Rust Anything, Shrink Anything and the applicable migration assessment; use OhMyRust doctor only for qualified Rust diagnosis and Hyperfine for matched-work timing. No global shell or tool changes are required.
+
 ## Reviewed portfolio pillars
 
 Use Athena’s [Portfolio Pillars](https://github.com/Herbertofury/Athena/blob/main/guidance/PORTFOLIO_PILLARS.md) to route the current task. The [common invariants](https://github.com/Herbertofury/Athena/blob/main/guidance/PRODUCT_INVARIANTS.md), all five independent experience checks (Usability, Usefulness, Interactability, Helpfulness, Instant Access), and relevant domain rules apply; keep this repo’s existing policies and pinned snapshots. Read only affected standards at task start and verify the real affected path at closeout, not on every command.

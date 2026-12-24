@@ -1,5 +1,9 @@
 """Process-level tests for deployment-free SDK qualification."""
 import json
+import io
+import runpy
+from contextlib import redirect_stdout, redirect_stderr
+from unittest.mock import Mock, patch
 from pathlib import Path
 import subprocess
 import sys
@@ -64,6 +68,43 @@ class SdkPreflightTests(unittest.TestCase):
 
     def test_missing_source_does_not_print_personal_path(self):
         self.assertNotIn("private-marker", run("--source", self.manifest.parent / "private-marker"))
+
+
+class PinWireTests(unittest.TestCase):
+    def test_cli_rejects_ambiguous_or_mistyped_pin(self):
+        # Exercise main and the real pin decoder without rewriting the tracked SDK pin.
+        main = runpy.run_path(str(SCRIPT))["main"]
+        original = json.dumps(PIN)
+        malformed = [
+            original.replace('"protocol": 1', '"protocol": 2, "protocol": 1'),
+            original.replace('"protocol": 1', '"prot\\u006fcol": 2, "protocol": 1'),
+            original.replace('"protocol": 1', '"protocol": true'),
+            original.replace('"protocol": 1', '"protocol": 1.0'),
+            json.dumps(dict(PIN, verified_contracts=PIN["verified_contracts"] + ["input-budget"])),
+            json.dumps(dict(PIN, verified_contracts=dict.fromkeys(PIN["verified_contracts"], True))),
+        ]
+        for index, raw in enumerate(malformed):
+            with self.subTest(case=index):
+                pin_path = Mock()
+                pin_path.read_text.return_value = raw
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with patch.dict(main.__globals__, {"PIN": pin_path}), redirect_stdout(stdout), redirect_stderr(stderr):
+                    result = main(["--json"])
+                self.assertEqual(result, 2)
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertIn("error", json.loads(stderr.getvalue()))
+
+    def test_unique_contracts_keep_existing_pin_summary(self):
+        main = runpy.run_path(str(SCRIPT))["main"]
+        pin_path = Mock()
+        pin_path.read_text.return_value = json.dumps(PIN)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.dict(main.__globals__, {"PIN": pin_path}), redirect_stdout(stdout), redirect_stderr(stderr):
+            result = main(["--json"])
+        self.assertEqual(result, 0)
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertEqual(json.loads(stdout.getvalue()), dict(PIN, source_checked=False, consumer_checked=False,
+                                                           upstream_checked=False, browser_launched=False))
 
 
 if __name__ == "__main__":

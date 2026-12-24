@@ -209,9 +209,15 @@ class SourceIndexTests(unittest.TestCase):
         attributes = self.source / ".git/info/attributes"
         attributes.parent.mkdir(parents=True, exist_ok=True)
         attributes.write_text("native/core/src/host.rs filter=synthetic\n", encoding="utf-8")
-        self.host.write_text("// changed to force a content comparison\n", encoding="utf-8")
+        # Different sizes let status report dirty without hashing or filtering.
+        before = self.host.stat()
+        self.host.write_text("// changed fixture\n", encoding="utf-8")
+        self.assertEqual(before.st_size, self.host.stat().st_size)
+        os.utime(self.host, ns=(before.st_atime_ns, before.st_mtime_ns + 2_000_000_000))
+        self.assertEqual(self.git("check-attr", "filter", "--", "native/core/src/host.rs"),
+                         "native/core/src/host.rs: filter: synthetic")
         # Control invokes the generated harmless command on synthetic text.
-        self.git("status", "--porcelain", "--", "native/core")
+        self.assertIn("native/core/src/host.rs", self.git("status", "--porcelain", "--", "native/core"))
         self.assertTrue(marker.is_file(), "synthetic clean-filter control did not execute")
         marker.unlink()
         self.assertIn("active Git filter attributes", self.preflight(ok=False))
@@ -223,7 +229,13 @@ class SourceIndexTests(unittest.TestCase):
         self.host.write_text("// trusted fixture\n", encoding="utf-8")
         attributes.write_text("native/core/src/host.rs -filter\noutside.txt filter=synthetic\n",
                               encoding="utf-8")
-        self.outside.write_text("unrelated content change\n", encoding="utf-8")
+        before = self.outside.stat()
+        self.outside.write_text("changed\n", encoding="utf-8")
+        self.assertEqual(before.st_size, self.outside.stat().st_size)
+        os.utime(self.outside, ns=(before.st_atime_ns, before.st_mtime_ns + 2_000_000_000))
+        self.assertIn("outside.txt", self.git("status", "--porcelain", "--", "outside.txt"))
+        self.assertTrue(marker.is_file(), "outside filter control did not execute")
+        marker.unlink()
         self.preflight(ok=True)
         self.assertFalse(marker.exists(), "preflight executed a filter outside the SDK scope")
 

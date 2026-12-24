@@ -23,14 +23,25 @@ def git(*args):
     return result.stdout.decode("utf-8").strip()
 
 
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate SDK contract field")
+        result[key] = value
+    return result
+
+
 def read_pin():
-    pin = json.loads(PIN.read_text(encoding="utf-8"))
+    pin = json.loads(PIN.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
+    contracts = pin["verified_contracts"]
     if (pin["schema"] != "noxviola.process-host.v1" or pin["owner"] != "Herbertofury/Noxviola"
-            or pin["runtime_qualified"] is not False or pin["protocol"] != 1
+            or pin["runtime_qualified"] is not False or type(pin["protocol"]) is not int or pin["protocol"] != 1
             or pin["crate"] != "noxviola-core" or pin["license"] != "GPL-3.0-only"
             or not all(re.fullmatch(r"[a-f0-9]{40}", pin[k]) for k in ("source_revision", "core_tree"))
             or not re.fullmatch(r"refs/heads/[a-zA-Z0-9/_-]+", pin["source_ref"])
-            or set(pin["verified_contracts"]) != {"request-roundtrip", "profile-namespace", "input-budget"}):
+            or not isinstance(contracts, list) or len(contracts) != 3
+            or set(contracts) != {"request-roundtrip", "profile-namespace", "input-budget"}):
         raise ValueError("unsupported SDK contract")
     return pin
 

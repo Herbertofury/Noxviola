@@ -3,6 +3,7 @@ import json
 import os
 import io
 import runpy
+import shutil
 from contextlib import redirect_stdout, redirect_stderr
 from unittest.mock import Mock, patch
 from pathlib import Path
@@ -107,11 +108,11 @@ class SourceIndexTests(unittest.TestCase):
                               stdin=subprocess.DEVNULL, capture_output=True, check=True,
                               timeout=8, text=True).stdout.strip()
 
-    def preflight(self, *, ok):
+    def preflight(self, *, ok, source=None):
         stdout, stderr = io.StringIO(), io.StringIO()
         with patch.dict(self.main.__globals__, {"read_pin": lambda: self.pin}), \
                 redirect_stdout(stdout), redirect_stderr(stderr):
-            code = self.main(["--json", "--source", str(self.source)])
+            code = self.main(["--json", "--source", str(source or self.source)])
         self.assertEqual(code, 0 if ok else 2, stderr.getvalue())
         if ok:
             self.assertEqual(stderr.getvalue(), "")
@@ -138,6 +139,41 @@ class SourceIndexTests(unittest.TestCase):
                 finally:
                     self.git("update-index", f"--no-{flag}", "--", "native/core/src/host.rs")
                     self.host.write_text("// trusted fixture\n", encoding="utf-8")
+
+    def test_ignored_nested_copy_cannot_inherit_parent_checkout_receipt(self):
+        nested = self.source / "ignored-copy"
+        shutil.copytree(self.core, nested / "native/core")
+        (nested / "native/core/src/host.rs").write_text("// unreviewed nested fixture\n", encoding="utf-8")
+        exclude = self.source / ".git/info/exclude"
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        with exclude.open("a", encoding="utf-8") as ignored:
+            ignored.write("\n/ignored-copy/\n")
+        def nested_git(*args):
+            return subprocess.run(["git", "-C", str(nested), *args],
+                                  stdin=subprocess.DEVNULL, capture_output=True,
+                                  check=True, timeout=8, text=True).stdout.strip()
+        # Prove the old checks could combine the ancestor's exact commit
+        # and core tree with empty path-relative status/index results.
+        self.assertEqual(nested_git("rev-parse", "--verify", "HEAD"),
+                         self.pin["source_revision"])
+        self.assertEqual(nested_git("rev-parse", "--verify", "HEAD:native/core"),
+                         self.pin["core_tree"])
+        self.assertEqual(nested_git("ls-files", "-v", "--", "native/core"), "")
+        self.assertEqual(nested_git("status", "--porcelain", "--", "native/core"), "")
+        self.assertIn("checkout root", self.preflight(ok=False, source=nested))
+        self.preflight(ok=True)
+
+    def test_explicit_source_ignores_ambient_repository_context(self):
+        # A caller can launch from another Git operation. Its repository
+        # variables do not describe the selected local SDK checkout.
+        missing = str(self.source / "missing-repository")
+        with patch.dict(os.environ, {"GIT_DIR": missing, "GIT_WORK_TREE": missing,
+                                    "GIT_INDEX_FILE": missing, "GIT_COMMON_DIR": missing,
+                                    "GIT_OBJECT_DIRECTORY": missing,
+                                    "GIT_CONFIG_COUNT": "1",
+                                    "GIT_CONFIG_KEY_0": "core.worktree",
+                                    "GIT_CONFIG_VALUE_0": missing}):
+            self.preflight(ok=True)
 
     def test_flags_outside_the_sdk_do_not_invalidate_its_clean_source(self):
         self.git("update-index", "--assume-unchanged", "--", "outside.txt")

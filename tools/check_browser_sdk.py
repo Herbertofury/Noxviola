@@ -14,12 +14,25 @@ import tomllib
 PIN = Path(__file__).resolve().parents[1] / "docs/sdk/host-v1.json"
 UPSTREAM = "https://github.com/Herbertofury/Noxviola.git"
 VERSION = "1.0.0"
+# Git's repository-local environment must not redirect an explicitly
+# selected SDK checkout to a different index, object store or work tree.
+# Preserve global/system settings and terminal policy for normal Git use.
+LOCAL_GIT_ENV = {
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT", "GIT_OBJECT_DIRECTORY", "GIT_DIR", "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE", "GIT_INDEX_FILE", "GIT_NAMESPACE",
+    "GIT_REPLACE_REF_BASE", "GIT_PREFIX", "GIT_SHALLOW_FILE", "GIT_COMMON_DIR",
+}
 
 
-def git(*args):
+def git(*args, local_checkout=False):
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    if local_checkout:
+        env = {k: v for k, v in env.items()
+               if k not in LOCAL_GIT_ENV and not re.fullmatch(r"GIT_CONFIG_(KEY|VALUE)_\d+", k)}
+        env["GIT_NO_REPLACE_OBJECTS"] = "1"
     result = subprocess.run(["git", "--no-optional-locks", *args], stdin=subprocess.DEVNULL,
-                            capture_output=True, check=True, timeout=30,
-                            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+                            capture_output=True, check=True, timeout=30, env=env)
     return result.stdout.decode("utf-8").strip()
 
 
@@ -48,7 +61,12 @@ def read_pin():
 
 def check_source(source, pin):
     def local(*args):
-        return git("-C", str(source), *args)
+        return git("-C", str(source), *args, local_checkout=True)
+    # Git accepts a subdirectory of a checkout, but the filesystem package
+    # paths below are relative to --source. Bind both to the same root
+    # before accepting any status or object-tree observation.
+    if Path(local("rev-parse", "--show-toplevel")).resolve() != source.resolve():
+        raise ValueError("SDK source must be the exact Git checkout root")
     if local("rev-parse", "--verify", "HEAD") != pin["source_revision"]:
         raise ValueError("wrong shared-host revision; the index or standalone browser is not this SDK")
     if local("rev-parse", "--verify", "HEAD:native/core") != pin["core_tree"]:

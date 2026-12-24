@@ -1,5 +1,6 @@
 """Process-level tests for deployment-free SDK qualification."""
 import json
+import os
 import io
 import runpy
 from contextlib import redirect_stdout, redirect_stderr
@@ -68,6 +69,80 @@ class SdkPreflightTests(unittest.TestCase):
 
     def test_missing_source_does_not_print_personal_path(self):
         self.assertNotIn("private-marker", run("--source", self.manifest.parent / "private-marker"))
+
+
+class SourceIndexTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.source = Path(tmp.name)
+        self.core = self.source / "native/core"
+        self.host = self.core / "src/host.rs"
+        self.host.parent.mkdir(parents=True)
+        self.host.write_text("// trusted fixture\n", encoding="utf-8")
+        (self.core / "Cargo.lock").write_text("version = 3\n", encoding="utf-8")
+        (self.core / "Cargo.toml").write_text(
+            '[package]\nname="noxviola-core"\nversion="0.1.0"\nlicense="GPL-3.0-only"\n',
+            encoding="utf-8")
+        self.outside = self.source / "outside.txt"
+        self.outside.write_text("fixture\n", encoding="utf-8")
+        # Use a disposable repository, no hooks, real remotes or personal Git configuration.
+        self.environment = patch.dict(os.environ, {
+            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_TERMINAL_PROMPT": "0",
+        })
+        self.environment.start()
+        self.addCleanup(self.environment.stop)
+        self.git("init", "-q", "--template=")
+        self.git("config", "core.autocrlf", "false")
+        self.git("add", "--", "native/core", "outside.txt")
+        self.git("-c", "user.name=SDK Fixture", "-c", "user.email=fixture@example.invalid",
+                 "-c", "commit.gpgSign=false", "commit", "-qm", "synthetic source")
+        self.pin = dict(PIN, source_revision=self.git("rev-parse", "HEAD"),
+                        core_tree=self.git("rev-parse", "HEAD:native/core"))
+        self.main = runpy.run_path(str(SCRIPT))["main"]
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.source), *args],
+                              stdin=subprocess.DEVNULL, capture_output=True, check=True,
+                              timeout=8, text=True).stdout.strip()
+
+    def preflight(self, *, ok):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.dict(self.main.__globals__, {"read_pin": lambda: self.pin}), \
+                redirect_stdout(stdout), redirect_stderr(stderr):
+            code = self.main(["--json", "--source", str(self.source)])
+        self.assertEqual(code, 0 if ok else 2, stderr.getvalue())
+        if ok:
+            self.assertEqual(stderr.getvalue(), "")
+            self.assertTrue(json.loads(stdout.getvalue())["source_checked"])
+            return None
+        self.assertEqual(stdout.getvalue(), "")
+        return json.loads(stderr.getvalue())["error"]
+
+    def test_normal_source_and_visible_edit(self):
+        self.preflight(ok=True)
+        self.host.write_text("// changed fixture\n", encoding="utf-8")
+        self.assertIn("local changes", self.preflight(ok=False))
+
+    def test_hidden_flags_do_not_qualify_changed_tracked_sdk_bytes(self):
+        for flag in ("assume-unchanged", "skip-worktree"):
+            with self.subTest(flag=flag):
+                self.git("update-index", f"--{flag}", "--", "native/core/src/host.rs")
+                self.host.write_text("// hidden fixture modification\n", encoding="utf-8")
+                try:
+                    self.assertEqual(self.git("status", "--porcelain", "--", "native/core"), "")
+                    before = self.git("ls-files", "-v", "--", "native/core")
+                    self.assertIn("hidden index flags", self.preflight(ok=False))
+                    self.assertEqual(self.git("ls-files", "-v", "--", "native/core"), before)
+                finally:
+                    self.git("update-index", f"--no-{flag}", "--", "native/core/src/host.rs")
+                    self.host.write_text("// trusted fixture\n", encoding="utf-8")
+
+    def test_flags_outside_the_sdk_do_not_invalidate_its_clean_source(self):
+        self.git("update-index", "--assume-unchanged", "--", "outside.txt")
+        self.outside.write_text("unrelated hidden edit\n", encoding="utf-8")
+        self.preflight(ok=True)
 
 
 class PinWireTests(unittest.TestCase):

@@ -53,6 +53,11 @@ def check_source(source, pin):
         raise ValueError("wrong shared-host revision; the index or standalone browser is not this SDK")
     if local("rev-parse", "--verify", "HEAD:native/core") != pin["core_tree"]:
         raise ValueError("unexpected core tree")
+    # Git status deliberately hides assume-unchanged and skip-worktree paths.
+    # A status-only clean receipt cannot qualify those tracked SDK bytes.
+    entries = local("ls-files", "-v", "-z", "--", "native/core").split("\0")
+    if any(entry[:1] == "S" or entry[:1].islower() for entry in entries):
+        raise ValueError("SDK working tree has hidden index flags; review tracked source before qualification")
     if local("status", "--porcelain", "--untracked-files=normal", "--", "native/core"):
         raise ValueError("SDK working tree contains local changes")
     core = source / "native/core"

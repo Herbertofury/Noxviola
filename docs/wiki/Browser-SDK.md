@@ -10,7 +10,7 @@ Use this check when wiring up a browser host. It tells you whether the exact SDK
 
 ## Check before upgrading
 
-Start in Noxviola’s default checkout, using Python 3.11+ and Git. The first command is offline. For the second, substitute the existing SDK checkout, the consumer's direct Cargo manifest and the workspace lockfile. The SDK checkout must contain `native/core` from the pinned integration commit.
+Start in Noxviola’s default checkout, using Python 3.11+ and Git. Local `--source` qualification requires Git 2.35.2 or newer so the checker can safely disable [filesystem monitor hooks](https://git-scm.com/docs/git-config#Documentation/git-config.txt-corefsmonitor). It also refuses active checkout filters on tracked SDK source before checking working-tree status, without changing your Git configuration. The first command is offline. For the second, substitute the existing SDK checkout, the consumer's direct Cargo manifest and the workspace lockfile. The SDK checkout must contain `native/core` from the pinned integration commit.
 
 ```sh
 python tools/check_browser_sdk.py --json

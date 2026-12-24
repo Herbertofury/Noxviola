@@ -4,6 +4,7 @@ import os
 import io
 import runpy
 import shutil
+import shlex
 from contextlib import redirect_stdout, redirect_stderr
 from unittest.mock import Mock, patch
 from pathlib import Path
@@ -175,10 +176,96 @@ class SourceIndexTests(unittest.TestCase):
                                     "GIT_CONFIG_VALUE_0": missing}):
             self.preflight(ok=True)
 
+    def test_local_fsmonitor_hook_is_not_executed_or_reconfigured(self):
+        script = self.source / "synthetic-fsmonitor.py"
+        marker = script.with_suffix(".called")
+        script.write_text(
+            "from pathlib import Path\nPath(__file__).with_suffix('.called').write_text('called')\nraise SystemExit(1)\n",
+            encoding="utf-8",
+        )
+        command = shlex.quote(Path(sys.executable).as_posix()) + " " + shlex.quote(script.as_posix())
+        self.git("config", "core.fsmonitor", command)
+        self.git("update-index", "--fsmonitor")
+        marker.unlink(missing_ok=True)
+        # Control uses only our harmless synthetic fixture command.
+        self.git("status", "--porcelain", "--", "native/core")
+        self.assertTrue(marker.is_file(), "synthetic monitor control did not execute")
+        marker.unlink()
+        self.preflight(ok=True)
+        self.assertFalse(marker.exists(), "preflight executed the configured monitor")
+        self.assertEqual(self.git("config", "--get", "core.fsmonitor"), command)
+
+    def test_active_clean_filter_is_refused_without_executing_it(self):
+        script = self.source / "synthetic-filter.py"
+        marker = script.with_suffix(".called")
+        script.write_text(
+            "import sys\nfrom pathlib import Path\nPath(__file__).with_suffix('.called').write_text('called')\n"
+            "sys.stdout.buffer.write(sys.stdin.buffer.read())\n",
+            encoding="utf-8",
+        )
+        command = shlex.quote(Path(sys.executable).as_posix()) + " " + shlex.quote(script.as_posix())
+        self.git("config", "filter.synthetic.clean", command)
+        self.git("config", "filter.synthetic.required", "true")
+        attributes = self.source / ".git/info/attributes"
+        attributes.parent.mkdir(parents=True, exist_ok=True)
+        attributes.write_text("native/core/src/host.rs filter=synthetic\n", encoding="utf-8")
+        # Different sizes let status report dirty without hashing or filtering.
+        before = self.host.stat()
+        self.host.write_text("// changed fixture\n", encoding="utf-8")
+        self.assertEqual(before.st_size, self.host.stat().st_size)
+        os.utime(self.host, ns=(before.st_atime_ns, before.st_mtime_ns + 2_000_000_000))
+        self.assertEqual(self.git("check-attr", "filter", "--", "native/core/src/host.rs"),
+                         "native/core/src/host.rs: filter: synthetic")
+        # Control invokes the generated harmless command on synthetic text.
+        self.assertIn("native/core/src/host.rs", self.git("status", "--porcelain", "--", "native/core"))
+        self.assertTrue(marker.is_file(), "synthetic clean-filter control did not execute")
+        marker.unlink()
+        self.assertIn("active Git filter attributes", self.preflight(ok=False))
+        self.assertFalse(marker.exists(), "preflight executed a clean filter before refusing")
+        self.assertEqual(self.git("config", "--get", "filter.synthetic.clean"), command)
+
+        # Unset filters and filters exclusively outside the SDK scope do
+        # not invalidate or execute during a clean core qualification.
+        self.host.write_text("// trusted fixture\n", encoding="utf-8")
+        attributes.write_text("native/core/src/host.rs -filter\noutside.txt filter=synthetic\n",
+                              encoding="utf-8")
+        before = self.outside.stat()
+        self.outside.write_text("changed\n", encoding="utf-8")
+        self.assertEqual(before.st_size, self.outside.stat().st_size)
+        os.utime(self.outside, ns=(before.st_atime_ns, before.st_mtime_ns + 2_000_000_000))
+        self.assertIn("outside.txt", self.git("status", "--porcelain", "--", "outside.txt"))
+        self.assertTrue(marker.is_file(), "outside filter control did not execute")
+        marker.unlink()
+        self.preflight(ok=True)
+        self.assertFalse(marker.exists(), "preflight executed a filter outside the SDK scope")
+
     def test_flags_outside_the_sdk_do_not_invalidate_its_clean_source(self):
         self.git("update-index", "--assume-unchanged", "--", "outside.txt")
         self.outside.write_text("unrelated hidden edit\n", encoding="utf-8")
         self.preflight(ok=True)
+
+
+class GitVersionBoundaryTests(unittest.TestCase):
+    def test_old_or_unknown_git_refuses_before_local_checkout_invocation(self):
+        main = runpy.run_path(str(SCRIPT))["main"]
+        for version in ("git version 2.35.1", "git version 2.26.0",
+                        "git version 2.35.2-rc0", "unknown version"):
+            with self.subTest(version=version):
+                git = Mock(return_value=version)
+                with patch.dict(main.__globals__, {"git": git}):
+                    with self.assertRaisesRegex(ValueError, "Git 2.35.2 or newer"):
+                        main.__globals__["check_source"](ROOT, PIN)
+                git.assert_called_once_with("--version")
+
+    def test_modern_git_version_formats_are_accepted(self):
+        main = runpy.run_path(str(SCRIPT))["main"]
+        for version in ("git version 2.35.2", "git version 2.56.1.windows.2",
+                        "git version 2.39.5 (Apple Git-154)"):
+            with self.subTest(version=version):
+                git = Mock(return_value=version)
+                with patch.dict(main.__globals__, {"git": git}):
+                    main.__globals__["require_safe_local_git"]()
+                git.assert_called_once_with("--version")
 
 
 class PinWireTests(unittest.TestCase):

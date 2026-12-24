@@ -27,11 +27,15 @@ LOCAL_GIT_ENV = {
 
 def git(*args, local_checkout=False):
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    command = ["git", "--no-optional-locks"]
     if local_checkout:
         env = {k: v for k, v in env.items()
                if k not in LOCAL_GIT_ENV and not re.fullmatch(r"GIT_CONFIG_(KEY|VALUE)_\d+", k)}
         env["GIT_NO_REPLACE_OBJECTS"] = "1"
-    result = subprocess.run(["git", "--no-optional-locks", *args], stdin=subprocess.DEVNULL,
+        # The minimum local Git version is checked before these options.
+        # Do not let a configured monitor execute or hide working-tree edits.
+        command += ["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"]
+    result = subprocess.run([*command, *args], stdin=subprocess.DEVNULL,
                             capture_output=True, check=True, timeout=30, env=env)
     return result.stdout.decode("utf-8").strip()
 
@@ -59,7 +63,22 @@ def read_pin():
     return pin
 
 
+def require_safe_local_git():
+    # Git <=2.35.1 treated even "false" as a monitor hook pathname.
+    # https://git-scm.com/docs/git-config#Documentation/git-config.txt-corefsmonitor
+    version = git("--version")
+    parsed = re.fullmatch(r"git version (\d+)\.(\d+)\.(\d+)([.\s-].*)?", version)
+    if not parsed:
+        raise ValueError("Local SDK source checks require Git 2.35.2 or newer")
+    number = tuple(int(parsed.group(i)) for i in range(1, 4))
+    if (number < (2, 35, 2)
+            or (number == (2, 35, 2) and re.search(r"[.-]rc\d", parsed.group(4) or "", re.I))):
+        raise ValueError("Local SDK source checks require Git 2.35.2 or newer")
+
+
 def check_source(source, pin):
+    require_safe_local_git()
+
     def local(*args):
         return git("-C", str(source), *args, local_checkout=True)
     # Git accepts a subdirectory of a checkout, but the filesystem package
@@ -73,9 +92,24 @@ def check_source(source, pin):
         raise ValueError("unexpected core tree")
     # Git status deliberately hides assume-unchanged and skip-worktree paths.
     # A status-only clean receipt cannot qualify those tracked SDK bytes.
-    entries = local("ls-files", "-v", "-z", "--", "native/core").split("\0")
+    entries = [entry for entry in local("ls-files", "-v", "-z", "--", "native/core").split("\0") if entry]
     if any(entry[:1] == "S" or entry[:1].islower() for entry in entries):
         raise ValueError("SDK working tree has hidden index flags; review tracked source before qualification")
+    if not entries or any(entry[1:2] != " " for entry in entries):
+        raise ValueError("SDK tracked core inventory is unavailable")
+    paths = [entry[2:] for entry in entries]
+    # Git status can execute a configured clean/process filter when
+    # checking a tracked file. Attribute inspection itself does not run
+    # filters; refuse active attributes before allowing status to read.
+    fields = local("check-attr", "-z", "filter", "--", *paths).split("\0")
+    if fields[-1:] == [""]:
+        fields.pop()
+    if (len(fields) != len(paths) * 3
+            or any(fields[i:i+2] != [path, "filter"]
+                   for i, path in zip(range(0, len(fields), 3), paths))):
+        raise ValueError("SDK source filter attributes could not be verified")
+    if any(value not in ("unspecified", "unset") for value in fields[2::3]):
+        raise ValueError("SDK source has active Git filter attributes; review without executing filters")
     if local("status", "--porcelain", "--untracked-files=normal", "--", "native/core"):
         raise ValueError("SDK working tree contains local changes")
     core = source / "native/core"

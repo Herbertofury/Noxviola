@@ -144,7 +144,9 @@ class SourceIndexTests(unittest.TestCase):
         nested = self.source / "ignored-copy"
         shutil.copytree(self.core, nested / "native/core")
         (nested / "native/core/src/host.rs").write_text("// unreviewed nested fixture\n", encoding="utf-8")
-        with (self.source / ".git/info/exclude").open("a", encoding="utf-8") as ignored:
+        exclude = self.source / ".git/info/exclude"
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        with exclude.open("a", encoding="utf-8") as ignored:
             ignored.write("\n/ignored-copy/\n")
         def nested_git(*args):
             return subprocess.run(["git", "-C", str(nested), *args],
